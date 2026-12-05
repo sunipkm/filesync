@@ -36,6 +36,79 @@ pub fn render_icon_rgba(size: u32) -> Vec<u8> {
     rgba
 }
 
+/// Renders the macOS app icon: Apple's icon grid rather than a full-bleed
+/// tile. macOS shows icon images as-is (it doesn't mask them the way iOS
+/// does), so a square tile looks like a hard-edged block next to every
+/// other Dock icon. This draws the body as a superellipse ("squircle",
+/// close to Apple's continuous-corner shape) spanning 824/1024 of the
+/// canvas, with transparent padding around it and a soft drop shadow,
+/// the same proportions as Apple's macOS app icon template.
+///
+/// Used for both the bundle's `.icns` (`icon::write_iconset`) and the
+/// runtime Dock icon (`icon::app_icon`, which eframe applies with
+/// `setApplicationIconImage`, overriding the bundle icon while running).
+#[allow(dead_code)]
+pub fn render_macos_icon_rgba(size: u32) -> Vec<u8> {
+    const BODY: f32 = 824.0 / 1024.0;
+    const EXPONENT: f32 = 5.0;
+    // Shadow per Apple's template: offset down, soft falloff, ~30% black.
+    const SHADOW_DY: f32 = 10.0 / 1024.0;
+    const SHADOW_SPREAD: f32 = 0.07;
+    const SHADOW_ALPHA: f32 = 0.30;
+
+    let s = size as f32;
+    let half_body = s * BODY / 2.0;
+    let c = s / 2.0;
+    // Normalized superellipse "radius": 1.0 exactly on the body's edge.
+    let radius = |x: f32, y: f32| -> f32 {
+        let nx = ((x - c) / half_body).abs();
+        let ny = ((y - c) / half_body).abs();
+        (nx.powf(EXPONENT) + ny.powf(EXPONENT)).powf(1.0 / EXPONENT)
+    };
+    let bg = bg_rgba();
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    const SS: usize = 4; // 4x4 supersampling for a smooth edge
+    let edge_band = 2.5 / half_body;
+    for py in 0..size {
+        for px in 0..size {
+            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let r = radius(cx, cy);
+            let coverage = if r < 1.0 - edge_band {
+                1.0
+            } else if r > 1.0 + edge_band {
+                0.0
+            } else {
+                let mut inside = 0;
+                for sy in 0..SS {
+                    for sx in 0..SS {
+                        let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
+                        let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                        if radius(x, y) <= 1.0 {
+                            inside += 1;
+                        }
+                    }
+                }
+                inside as f32 / (SS * SS) as f32
+            };
+            let rs = radius(cx, cy - SHADOW_DY * s);
+            let t = ((rs - 1.0 + SHADOW_SPREAD * 0.5) / SHADOW_SPREAD).clamp(0.0, 1.0);
+            let shadow = SHADOW_ALPHA * (1.0 - t * t * (3.0 - 2.0 * t));
+            // Body over shadow ("over" compositing, unpremultiplied output).
+            let a = coverage + shadow * (1.0 - coverage);
+            let idx = ((py * size + px) * 4) as usize;
+            if a > 0.0 {
+                for ch in 0..3 {
+                    rgba[idx + ch] = (bg[ch] as f32 * coverage / a).round() as u8;
+                }
+                rgba[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+    let ch = single_char(icon_glyphs::PAPER_PLANE_TILT);
+    draw_glyph_centered(&mut rgba, size, size, ch, 0.58 * BODY, bg, fg_rgba());
+    rgba
+}
+
 /// Renders the macOS installer DMG's Finder-window background: a solid
 /// tile in the app's own colors with a right-pointing arrow between
 /// where the CI packaging step (see `.github/workflows/ci.yml`) tells
@@ -92,15 +165,34 @@ fn draw_glyph_centered(
     let scale = height as f32 * scale_of_height;
 
     // `outline_glyph` positions the outline relative to wherever the
-    // glyph's origin was placed; probe once at the origin to learn its
-    // natural size, then re-outline at the position that centers it.
+    // glyph's origin was placed; probe once at the origin, then re-outline
+    // at the position that centers it.
+    //
+    // Centered *optically*, on the ink's center of mass, not on its
+    // bounding box: an asymmetric glyph like the paper plane has its long
+    // thin tips at the top-right and bottom, so box-centering leaves its
+    // visual weight sitting off to one side.
     let Some(probe) = font.outline_glyph(glyph_id.with_scale_and_position(scale, point(0.0, 0.0)))
     else {
         return;
     };
     let natural = probe.px_bounds();
-    let pos_x = (width as f32 - natural.width()) / 2.0 - natural.min.x;
-    let pos_y = (height as f32 - natural.height()) / 2.0 - natural.min.y;
+    let (mut sum, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32);
+    probe.draw(|x, y, coverage| {
+        sum += coverage;
+        sx += coverage * (x as f32 + 0.5);
+        sy += coverage * (y as f32 + 0.5);
+    });
+    let (cx, cy) = if sum > 0.0 {
+        (natural.min.x + sx / sum, natural.min.y + sy / sum)
+    } else {
+        (
+            natural.min.x + natural.width() / 2.0,
+            natural.min.y + natural.height() / 2.0,
+        )
+    };
+    let pos_x = width as f32 / 2.0 - cx;
+    let pos_y = height as f32 / 2.0 - cy;
 
     let Some(outline) =
         font.outline_glyph(glyph_id.with_scale_and_position(scale, point(pos_x, pos_y)))

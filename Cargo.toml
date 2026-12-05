@@ -1,6 +1,6 @@
 [package]
 name = "filesync"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "AirDrop-style file sending and rsync-style folder sync between paired machines"
 license = "MIT"

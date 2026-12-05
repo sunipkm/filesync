@@ -19,10 +19,22 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use crate::icon_render::{render_dmg_background_rgba, render_icon_rgba};
+use crate::icon_render::{render_dmg_background_rgba, render_icon_rgba, render_macos_icon_rgba};
 
 /// Size used for the window/taskbar/dock icon set via `with_icon(...)`.
-const WINDOW_ICON_SIZE: u32 = 256;
+/// macOS gets a larger one: eframe makes it the Dock icon, shown at up to
+/// 256pt on Retina (512 px).
+const WINDOW_ICON_SIZE: u32 = if cfg!(target_os = "macos") { 512 } else { 256 };
+
+/// The runtime icon in the platform's expected shape: Apple's rounded
+/// icon grid on macOS (see `render_macos_icon_rgba`), a full tile elsewhere.
+fn platform_icon_rgba(size: u32) -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        render_macos_icon_rgba(size)
+    } else {
+        render_icon_rgba(size)
+    }
+}
 
 /// Rasterized once (font loading + glyph outlining isn't free) and
 /// cached for the process's lifetime; every caller gets a cheap clone of
@@ -31,7 +43,7 @@ pub fn app_icon() -> Arc<egui::IconData> {
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
     ICON.get_or_init(|| {
         Arc::new(egui::IconData {
-            rgba: render_icon_rgba(WINDOW_ICON_SIZE),
+            rgba: platform_icon_rgba(WINDOW_ICON_SIZE),
             width: WINDOW_ICON_SIZE,
             height: WINDOW_ICON_SIZE,
         })
@@ -59,10 +71,11 @@ const ICONSET_ENTRIES: &[(&str, u32)] = &[
 /// missing), ready for `iconutil -c icns <dir> -o AppIcon.icns`.
 pub fn write_iconset(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
+    // An .iconset is only ever built into a macOS .app: always Apple's shape.
     for (name, size) in ICONSET_ENTRIES {
-        let rgba = render_icon_rgba(*size);
+        let rgba = render_macos_icon_rgba(*size);
         let image = image::RgbaImage::from_raw(*size, *size, rgba)
-            .expect("render_icon_rgba always returns exactly size*size*4 bytes");
+            .expect("render_macos_icon_rgba always returns exactly size*size*4 bytes");
         image.save_with_format(dir.join(name), image::ImageFormat::Png)?;
     }
     Ok(())
