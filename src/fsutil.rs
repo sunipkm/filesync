@@ -1,0 +1,335 @@
+//! Filesystem helpers: remote-path validation and share resolution,
+//! directory listings, and building transfer manifests.
+//!
+//! Everything a peer sends is treated as hostile: remote paths may only
+//! contain plain name components (no `..`, roots, drive prefixes or
+//! separators other than `/`), and the receiver never writes *through* a
+//! symlink, so a transfer can't escape its destination directory.
+
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::config::Config;
+use crate::protocol::{DirEntry, EntryKind, FileEntry};
+
+/// Validates one `/`-separated relative path from the network and turns it
+/// into a native relative `PathBuf`.
+pub fn validate_rel(rel: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".."
+            || part.contains('\\')
+            || part.contains('\0')
+            || (cfg!(windows) && part.contains(':'))
+        {
+            bail!("unsafe path component {part:?} in {rel:?}");
+        }
+        let p = Path::new(part);
+        if !matches!(p.components().next(), Some(Component::Normal(_)))
+            || p.components().count() != 1
+        {
+            bail!("unsafe path component {part:?} in {rel:?}");
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Resolves a remote path `<share>/<rest>` against this device's shares.
+pub fn resolve_share_path(cfg: &Config, remote: &str, need_write: bool) -> Result<PathBuf> {
+    let remote = remote.trim_matches('/');
+    let (share_name, rest) = remote.split_once('/').unwrap_or((remote, ""));
+    let share = cfg
+        .share(share_name)
+        .ok_or_else(|| anyhow!("no share named {share_name:?}"))?;
+    if need_write && !share.writable {
+        bail!("share {share_name:?} is read-only");
+    }
+    let rel = validate_rel(rest)?;
+    let full = share.path.join(&rel);
+    ensure_no_symlink_ancestors(&share.path, &rel)?;
+    Ok(full)
+}
+
+/// Fails if any existing component of `base/rel` (below `base`) is a
+/// symlink: following one would let a remote peer read or write outside
+/// the share or destination directory.
+pub fn ensure_no_symlink_ancestors(base: &Path, rel: &Path) -> Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                bail!("refusing to traverse symlink {}", cur.display())
+            }
+            Ok(_) => {}
+            Err(_) => break, // doesn't exist yet: nothing further can be a symlink
+        }
+    }
+    Ok(())
+}
+
+/// Joins a validated manifest path onto `dest`, refusing symlink traversal.
+pub fn safe_join(dest: &Path, rel: &str) -> Result<PathBuf> {
+    let rel = validate_rel(rel)?;
+    if rel.as_os_str().is_empty() {
+        bail!("empty path");
+    }
+    ensure_no_symlink_ancestors(dest, &rel)?;
+    Ok(dest.join(rel))
+}
+
+pub fn list_shares(cfg: &Config) -> Vec<DirEntry> {
+    cfg.shares
+        .iter()
+        .map(|s| DirEntry {
+            name: s.name.clone(),
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+        })
+        .collect()
+}
+
+pub fn list_dir(dir: &Path) -> Result<Vec<DirEntry>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let Ok(entry) = entry else { continue };
+        let Ok(md) = entry.metadata() else { continue };
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        out.push(DirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: md.is_dir(),
+            size: if md.is_dir() { 0 } else { md.len() },
+            mtime: mtime(&md).0,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+pub fn mtime(md: &std::fs::Metadata) -> (i64, u32) {
+    match md.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => (-(e.duration().as_secs() as i64), 0),
+        },
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn mode(md: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        0
+    }
+}
+
+fn entry_for(path: &Path, rel: String, md: &std::fs::Metadata) -> FileEntry {
+    let _ = path;
+    let (mtime_s, mtime_ns) = mtime(md);
+    FileEntry {
+        path: rel,
+        kind: if md.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        },
+        size: if md.is_dir() { 0 } else { md.len() },
+        mtime_s,
+        mtime_ns,
+        mode: mode(md),
+    }
+}
+
+/// A transfer manifest, plus where each entry lives locally on the sender.
+pub struct Manifest {
+    pub entries: Vec<FileEntry>,
+    pub local: Vec<PathBuf>,
+    pub roots: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+impl Manifest {
+    pub fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size).sum()
+    }
+    pub fn total_files(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .count() as u64
+    }
+}
+
+/// Builds the manifest for `sources` the way `rsync -a src1 src2 dest/`
+/// would: each source lands in the destination under its own name.
+/// Symlinks and special files are skipped (and reported in `skipped`).
+pub fn build_manifest(sources: &[PathBuf]) -> Result<Manifest> {
+    let mut m = Manifest {
+        entries: Vec::new(),
+        local: Vec::new(),
+        roots: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for src in sources {
+        let name = src
+            .file_name()
+            .ok_or_else(|| anyhow!("can't send {} (no file name)", src.display()))?
+            .to_string_lossy()
+            .into_owned();
+        if m.roots.contains(&name) {
+            bail!("two sources are both named {name:?}");
+        }
+        let md =
+            std::fs::symlink_metadata(src).with_context(|| format!("reading {}", src.display()))?;
+        if md.file_type().is_symlink() {
+            // A symlink given explicitly as a source is followed (like a
+            // file dropped from a desktop shortcut); ones found while
+            // walking a directory are not.
+            let target = std::fs::canonicalize(src)?;
+            let tmd = std::fs::metadata(&target)?;
+            m.roots.push(name.clone());
+            push_tree(&mut m, &target, &name, &tmd)?;
+            continue;
+        }
+        m.roots.push(name.clone());
+        push_tree(&mut m, src, &name, &md)?;
+    }
+    Ok(m)
+}
+
+fn push_tree(m: &mut Manifest, src: &Path, name: &str, md: &std::fs::Metadata) -> Result<()> {
+    if md.is_file() {
+        m.entries.push(entry_for(src, name.to_string(), md));
+        m.local.push(src.to_path_buf());
+        return Ok(());
+    }
+    if !md.is_dir() {
+        m.skipped.push(name.to_string());
+        return Ok(());
+    }
+    for item in walkdir::WalkDir::new(src)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
+        let item = match item {
+            Ok(i) => i,
+            Err(e) => {
+                m.skipped.push(format!("{e}"));
+                continue;
+            }
+        };
+        let rel = item
+            .path()
+            .strip_prefix(src)
+            .expect("walkdir yields paths under its root");
+        let mut rel_str = name.to_string();
+        for comp in rel.components() {
+            rel_str.push('/');
+            rel_str.push_str(&comp.as_os_str().to_string_lossy());
+        }
+        let ft = item.file_type();
+        if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+            m.skipped.push(rel_str);
+            continue;
+        }
+        let Ok(imd) = item.metadata() else {
+            m.skipped.push(rel_str);
+            continue;
+        };
+        m.entries.push(entry_for(item.path(), rel_str, &imd));
+        m.local.push(item.path().to_path_buf());
+    }
+    Ok(())
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Picks a name that doesn't exist yet in `dir`: `name`, `name (2)`, ...
+pub fn unique_child(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 2.. {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal() {
+        assert!(validate_rel("../etc/passwd").is_err());
+        assert!(validate_rel("a/../../b").is_err());
+        assert!(validate_rel("a\\..\\b").is_err());
+        assert!(validate_rel("/abs").is_ok()); // leading slash is just stripped
+        assert_eq!(
+            validate_rel("a/b/c").unwrap(),
+            PathBuf::from("a").join("b").join("c")
+        );
+        assert_eq!(validate_rel("").unwrap(), PathBuf::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/tmp", dir.path().join("link")).unwrap();
+        assert!(safe_join(dir.path(), "link/x").is_err());
+        assert!(safe_join(dir.path(), "real/x").is_ok());
+    }
+
+    #[test]
+    fn manifest_places_sources_under_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("proj/sub")).unwrap();
+        std::fs::write(dir.path().join("proj/sub/a.txt"), b"hi").unwrap();
+        std::fs::write(dir.path().join("lone.bin"), b"xyz").unwrap();
+        let m = build_manifest(&[dir.path().join("proj"), dir.path().join("lone.bin")]).unwrap();
+        let paths: Vec<_> = m.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["proj", "proj/sub", "proj/sub/a.txt", "lone.bin"]);
+        assert_eq!(m.total_bytes(), 5);
+        assert_eq!(m.total_files(), 2);
+    }
+}

@@ -1,0 +1,94 @@
+# FileSync
+
+AirDrop-style file sending and rsync-style folder sync between your own machines,
+on Windows, macOS and Linux.
+
+- **Send**: drop files or folders on the window, use the tray menu, or right-click
+  **Send with FileSync** in Explorer / Finder / Nautilus / Dolphin / Nemo / Caja.
+  Pick a device and, for paired devices, the destination folder on that device.
+- **Send to unpaired devices**: the receiver gets a prompt showing what's coming,
+  a verification code, and a folder picker for where to save it.
+- **Browse and grab**: browse a paired device's shared folders and pull files or
+  folders. Re-pulling only transfers what changed.
+- **Discovery**: devices on the LAN find each other over mDNS. Devices elsewhere
+  (VPN, remote servers) can be added by `host[:port]`.
+
+## How syncing works
+
+Every transfer works like `rsync -a src… dest/`:
+
+| Step | What happens |
+|---|---|
+| Quick check | Files with the same size and mtime on the receiver are skipped. |
+| Delta (≤ 128 MB) | Rolling-checksum rsync delta: only changed regions cross the wire, even after insertions. |
+| Blocks (> 128 MB) | Per-block BLAKE3 comparison, streamed in constant memory. |
+| Verify | Every file is checked against the sender's BLAKE3 hash before it's atomically renamed into place. |
+| Metadata | Mtimes and Unix permission bits are preserved. Symlinks are skipped. |
+| Mirror | Optional `--delete` (the "Mirror" checkbox) removes receiver files the source no longer has, scoped to the transferred folders. |
+
+Sending into a device's *default* download folder never overwrites: a second `photo.jpg`
+arrives as `photo (2).jpg`. Sending to an explicit folder updates it in place, like rsync.
+
+## Security model
+
+- Each device has a self-signed certificate created on first run. Its BLAKE3
+  fingerprint is the device ID. All traffic is TLS 1.3 with mutual authentication.
+- **Pairing**: both screens show a 6-digit code derived from both fingerprints, and
+  *both* users must confirm. A man-in-the-middle would cause the two screens to
+  show different codes. After pairing, every connection is pinned to the stored
+  fingerprint, like SSH's `known_hosts`.
+- **Paired devices** can browse and pull from your **shared folders**, and push into
+  writable ones. By default your home folder is shared and writable; change this
+  under *Settings → Shared folders*.
+- **Unpaired devices** can only *offer* files. Nothing is written until you accept,
+  and they can never delete anything. You can turn offers off entirely.
+- Remote paths are validated: no `..`, absolute paths or drive prefixes, and no
+  traversal through symlinks.
+
+## Using it
+
+Run `filesync` to open the window. Closing the window hides it to the tray, so the
+device keeps receiving files.
+
+Everything is also available from the CLI:
+
+```sh
+filesync devices                          # paired + nearby devices
+filesync pair laptop                      # or: filesync pair 10.0.0.5[:47821]
+filesync push laptop ./photos             # receiver's download folder
+filesync push laptop ./site --to Home/www --delete   # mirror into a folder
+filesync ls laptop Home/Documents
+filesync pull laptop Home/Documents/thesis --to ~/work
+filesync share add Projects ~/Projects [--read-only]
+filesync integrate install                # "Send with FileSync" context menu
+```
+
+For a headless server, run `filesync daemon [--port N]`. Pair requests and offers are
+printed to its stderr; answer them with `filesync prompts`, then
+`filesync accept <id> [--to DIR]` or `filesync reject <id>`.
+
+The default port is TCP **47821**: allow it through the firewall on machines that should
+receive. Config and identity live in the OS config directory (`filesync id` shows
+where). Set `FILESYNC_HOME` to run several independent instances on one machine.
+
+## Platform notes
+
+- **macOS**: the context-menu entry is a Finder Quick Action (right-click → Quick
+  Actions). The first launch asks for Local Network access, which discovery needs.
+- **Windows**: the installer adds a Start Menu entry, starts FileSync at login, and
+  registers the Explorer verb. On Windows 11 the verb is under "Show more options".
+- **Linux**: the binary registers its own `.desktop` entry and icons on first launch.
+  The tray uses the StatusNotifierItem protocol, so plain GNOME needs the AppIndicator
+  extension; otherwise turn off *close to tray*. Thunar keeps custom actions in a
+  shared `uca.xml`, so add one by hand with the command `filesync send %F`.
+
+## Building
+
+```sh
+cargo build --release
+cargo test
+```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests on all three OSes. A `vX.Y.Z`
+tag also builds a macOS DMG, a Windows NSIS installer and a Linux tarball, and
+publishes them as a GitHub release.

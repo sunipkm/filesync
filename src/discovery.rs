@@ -1,0 +1,155 @@
+//! LAN discovery over mDNS/DNS-SD (`_filesync._tcp.local.`).
+//!
+//! Each device advertises its ID (certificate fingerprint) and display
+//! name in TXT records and browses for everyone else. Discovery is
+//! purely a convenience: nothing advertised is trusted. Every connection
+//! is still authenticated against the fingerprint (see `node::connect`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Result;
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+use crate::node::{Discovered, Node};
+
+pub const SERVICE_TYPE: &str = "_filesync._tcp.local.";
+
+/// Starts browsing, and advertising too when `advertise_port` is set (one-
+/// shot CLI commands browse only, since they don't accept connections).
+pub fn start(node: &Arc<Node>, advertise_port: Option<u16>) -> Result<()> {
+    let daemon = ServiceDaemon::new()?;
+    if let Some(port) = advertise_port {
+        advertise(node, &daemon, port)?;
+    }
+    let rx = daemon.browse(SERVICE_TYPE)?;
+    *node.mdns.lock().unwrap() = Some(daemon);
+
+    let node = node.clone();
+    std::thread::Builder::new()
+        .name("mdns-browse".into())
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                handle_event(&node, event);
+            }
+        })?;
+    Ok(())
+}
+
+fn instance_name(node: &Node) -> String {
+    // The instance name must be unique on the network; the ID prefix makes
+    // it so even when two machines share a hostname.
+    format!("{} {}", node.name(), &node.id()[..12])
+}
+
+fn advertise(node: &Node, daemon: &ServiceDaemon, port: u16) -> Result<()> {
+    let host = format!(
+        "{}.local.",
+        crate::config::default_device_name()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            })
+            .collect::<String>()
+    );
+    let props = [
+        ("id", node.id().to_string()),
+        ("name", node.name()),
+        ("v", crate::protocol::PROTOCOL_VERSION.to_string()),
+    ];
+    let info = ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name(node),
+        &host,
+        "",
+        port,
+        &props[..],
+    )?
+    .enable_addr_auto();
+    daemon.register(info)?;
+    Ok(())
+}
+
+/// Re-announces after the device name changed.
+pub fn readvertise(node: &Arc<Node>, old_name: &str) {
+    let Some(port) = *node.listen_port.lock().unwrap() else {
+        return;
+    };
+    let guard = node.mdns.lock().unwrap();
+    let Some(daemon) = guard.as_ref() else { return };
+    let old = format!("{} {}.{SERVICE_TYPE}", old_name, &node.id()[..12]);
+    let _ = daemon.unregister(&escape_dots(&old));
+    if let Err(e) = advertise(node, daemon, port) {
+        log::warn!("mDNS re-advertise failed: {e}");
+    }
+}
+
+fn escape_dots(fullname: &str) -> String {
+    // Only the instance part may contain escaped dots; it ends right before
+    // the service type suffix.
+    match fullname.strip_suffix(&format!(".{SERVICE_TYPE}")) {
+        Some(inst) => format!("{}.{SERVICE_TYPE}", inst.replace('.', "\\.")),
+        None => fullname.to_string(),
+    }
+}
+
+fn handle_event(node: &Arc<Node>, event: ServiceEvent) {
+    match event {
+        ServiceEvent::ServiceResolved(info) => {
+            let Some(id) = info.get_property_val_str("id").map(str::to_string) else {
+                return;
+            };
+            if id == node.id() || id.len() != 64 {
+                return;
+            }
+            let name = info
+                .get_property_val_str("name")
+                .unwrap_or("unknown")
+                .to_string();
+            let port = info.get_port();
+            let mut addrs: Vec<SocketAddr> = info
+                .get_addresses()
+                .iter()
+                .map(|a| a.to_ip_addr())
+                .filter(|ip| match ip {
+                    // Link-local v6 needs a scope ID we don't carry; skip it.
+                    std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+                    _ => true,
+                })
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect();
+            if addrs.is_empty() {
+                return;
+            }
+            // Loopback only shows up for instances on this same machine
+            // (handy for testing); prefer real interfaces otherwise.
+            addrs.sort_by_key(|a| (a.ip().is_loopback(), a.is_ipv6()));
+            node.discovered.lock().unwrap().insert(
+                id.clone(),
+                Discovered {
+                    id,
+                    name,
+                    addrs,
+                    fullname: info.get_fullname().to_string(),
+                },
+            );
+            node.notify();
+        }
+        ServiceEvent::ServiceRemoved(_, fullname) => {
+            node.discovered
+                .lock()
+                .unwrap()
+                .retain(|_, d| d.fullname != fullname);
+            node.notify();
+        }
+        _ => {}
+    }
+}
+
+pub fn shutdown(node: &Node) {
+    if let Some(d) = node.mdns.lock().unwrap().take() {
+        let _ = d.shutdown();
+    }
+}

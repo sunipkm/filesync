@@ -1,0 +1,163 @@
+//! Persistent per-device settings: this device's name and listening port,
+//! the folders it exposes to paired devices ("shares"), and the list of
+//! devices it has paired with.
+//!
+//! Everything lives in one TOML file inside the app's home directory
+//! (see [`home_dir`]) next to the TLS identity (see `identity.rs`).
+//! `FILESYNC_HOME` overrides the location, which is what lets two
+//! independent instances run side by side on one machine for testing.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PORT: u16 = 47821;
+const CONFIG_FILE: &str = "config.toml";
+
+/// A local folder exposed to paired devices. Remote paths are written as
+/// `<share name>/<relative path>`; nothing outside a share is reachable
+/// over the network.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Share {
+    pub name: String,
+    pub path: PathBuf,
+    /// Whether paired devices may push into this share. Pulling (read
+    /// access) is always allowed for paired devices.
+    #[serde(default = "yes")]
+    pub writable: bool,
+}
+
+/// A device this one has paired with. `id` is the hex BLAKE3 fingerprint
+/// of the peer's TLS certificate: the connection is authenticated against
+/// it on every connect, so a device on the network that merely claims the
+/// same name is rejected.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+    /// `host[:port]` entered by hand, for peers mDNS can't see (other
+    /// subnets, VPNs, the public internet).
+    #[serde(default)]
+    pub manual_addr: Option<String>,
+    /// Addresses this peer was last reached at, tried when it's not
+    /// currently visible over mDNS.
+    #[serde(default)]
+    pub last_addrs: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub name: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// Where incoming files land when the sender doesn't pick a
+    /// destination (always the case for unpaired senders, whose transfers
+    /// the user approves and may redirect in the accept prompt).
+    pub download_dir: PathBuf,
+    /// Let devices that aren't paired offer files. Each offer still needs
+    /// to be accepted by hand; turning this off rejects them outright.
+    #[serde(default = "yes")]
+    pub accept_unpaired: bool,
+    /// Hide to the tray instead of quitting when the window is closed.
+    #[serde(default = "yes")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub shares: Vec<Share>,
+    #[serde(default)]
+    pub peers: Vec<Peer>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let download_dir = dirs::download_dir().unwrap_or_else(|| home.join("Downloads"));
+        Config {
+            name: default_device_name(),
+            port: DEFAULT_PORT,
+            download_dir,
+            accept_unpaired: true,
+            close_to_tray: true,
+            shares: vec![Share {
+                name: "Home".into(),
+                path: home,
+                writable: true,
+            }],
+            peers: Vec::new(),
+        }
+    }
+}
+
+pub fn default_device_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .map(|h| h.trim_end_matches(".local").to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "filesync-device".into())
+}
+
+/// The app's home directory: `$FILESYNC_HOME`, or the OS config directory
+/// (`~/.config/filesync`, `~/Library/Application Support/filesync`,
+/// `%APPDATA%\filesync`).
+pub fn home_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FILESYNC_HOME") {
+        return PathBuf::from(dir);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("filesync")
+}
+
+impl Config {
+    pub fn load(home: &Path) -> Result<Config> {
+        let path = home.join(CONFIG_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Config::default();
+                cfg.save(home)?;
+                Ok(cfg)
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Writes atomically (temp file + rename) so a crash mid-write can
+    /// never leave a truncated config, which would lose every pairing.
+    pub fn save(&self, home: &Path) -> Result<()> {
+        std::fs::create_dir_all(home)?;
+        let text = toml::to_string_pretty(self)?;
+        let tmp = home.join(format!("{CONFIG_FILE}.tmp"));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, home.join(CONFIG_FILE))?;
+        Ok(())
+    }
+
+    pub fn peer(&self, id: &str) -> Option<&Peer> {
+        self.peers.iter().find(|p| p.id == id)
+    }
+
+    pub fn peer_mut(&mut self, id: &str) -> Option<&mut Peer> {
+        self.peers.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn is_paired(&self, id: &str) -> bool {
+        self.peer(id).is_some()
+    }
+
+    pub fn share(&self, name: &str) -> Option<&Share> {
+        self.shares.iter().find(|s| s.name == name)
+    }
+}
