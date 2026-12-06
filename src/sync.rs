@@ -472,9 +472,56 @@ enum Need {
     Blocks,
 }
 
+/// What a transfer created on the receiving side, so an interrupted one
+/// can be discarded (see [`Journal::discard`]). Files that already existed
+/// and were updated are never listed: discarding never deletes them.
+#[derive(Debug, Default)]
+pub struct Journal {
+    pub created_files: Vec<PathBuf>,
+    pub created_dirs: Vec<PathBuf>,
+    /// Partially received files kept for resuming.
+    pub partials: Vec<PathBuf>,
+}
+
+impl Journal {
+    pub fn is_empty(&self) -> bool {
+        self.created_files.is_empty() && self.created_dirs.is_empty() && self.partials.is_empty()
+    }
+
+    /// Removes everything this transfer created; returns how many items
+    /// were removed. Folders are only removed if empty (something else may
+    /// have been put in them meanwhile).
+    pub fn discard(&mut self) -> usize {
+        let mut n = 0;
+        for f in self.created_files.drain(..).chain(self.partials.drain(..)) {
+            if std::fs::remove_file(&f).is_ok() {
+                n += 1;
+            }
+        }
+        for d in self.created_dirs.drain(..).rev() {
+            if std::fs::remove_dir(&d).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// Where an interrupted file's data is kept until the transfer is resumed
+/// (or discarded): next to its destination, hidden.
+pub fn partial_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    target.with_file_name(format!(".{name}.filesync-partial"))
+}
+
 pub struct ReceiveOptions {
     pub dest: PathBuf,
     pub delete: bool,
+    /// Records what's created, for discarding an interrupted transfer.
+    pub journal: Arc<Mutex<Journal>>,
     /// AirDrop-style drops into a default folder (Downloads) must never
     /// clobber what's already there: rename incoming top-level items that
     /// collide (`photo (2).jpg`). Explicit-destination syncs leave this off
@@ -543,42 +590,65 @@ where
     // Directories first (the manifest lists parents before children).
     for (e, t) in entries.iter().zip(&targets) {
         if let (EntryKind::Dir, Some(t)) = (e.kind, t) {
-            if let Ok(md) = std::fs::symlink_metadata(t)
-                && !md.is_dir()
-            {
-                log::warn!("{} exists and is not a directory", t.display());
-                continue;
+            match std::fs::symlink_metadata(t) {
+                Ok(md) if !md.is_dir() => {
+                    log::warn!("{} exists and is not a directory", t.display());
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    std::fs::create_dir_all(t)
+                        .with_context(|| format!("creating {}", t.display()))?;
+                    opts.journal.lock().unwrap().created_dirs.push(t.clone());
+                }
             }
-            std::fs::create_dir_all(t).with_context(|| format!("creating {}", t.display()))?;
         }
     }
 
     // Quick check, rsync style: same size and mtime means up to date.
     let mut needs: Vec<(u32, Need)> = Vec::new();
+    // The local file each delta/block transfer is computed against: the
+    // existing destination, or a partial file left by an interrupted run
+    // (that's what makes resuming cheap).
+    let mut bases: std::collections::HashMap<u32, PathBuf> = Default::default();
     let mut plan_bytes = 0u64;
     for (i, (e, t)) in entries.iter().zip(&targets).enumerate() {
         let (EntryKind::File, Some(t)) = (e.kind, t) else {
             continue;
+        };
+        let pick = |base_len: u64| {
+            if base_len == 0 || e.size == 0 {
+                Need::Full
+            } else if base_len <= DELTA_MAX && e.size <= DELTA_MAX {
+                Need::Delta
+            } else {
+                Need::Blocks
+            }
         };
         let need = match std::fs::symlink_metadata(t) {
             Ok(md) if md.is_file() => {
                 if md.len() == e.size && fsutil::mtime(&md).0 == e.mtime_s {
                     continue;
                 }
-                if md.len() == 0 || e.size == 0 {
-                    Need::Full
-                } else if md.len() <= DELTA_MAX && e.size <= DELTA_MAX {
-                    Need::Delta
-                } else {
-                    Need::Blocks
-                }
+                bases.insert(i as u32, t.clone());
+                pick(md.len())
             }
             Ok(_) => {
                 log::warn!("{} is in the way (not a regular file)", t.display());
                 summary.files_failed += 1;
                 continue;
             }
-            Err(_) => Need::Full,
+            Err(_) => {
+                let partial = partial_path(t);
+                match std::fs::metadata(&partial) {
+                    Ok(md) if md.is_file() && md.len() > 0 => {
+                        log::debug!("resuming {} from {} bytes", e.path, md.len());
+                        bases.insert(i as u32, partial);
+                        pick(md.len())
+                    }
+                    _ => Need::Full,
+                }
+            }
         };
         plan_bytes += e.size;
         needs.push((i as u32, need));
@@ -594,8 +664,8 @@ where
     let targets = Arc::new(targets);
     let writer = {
         let entries = entries.clone();
-        let targets = targets.clone();
         let needs = needs.clone();
+        let bases = bases.clone();
         let files = needs.len() as u64;
         async move {
             write_msg(
@@ -610,7 +680,7 @@ where
                 let msg = match need {
                     Need::Full => Msg::NeedFull { idx },
                     Need::Delta | Need::Blocks => {
-                        let path = targets[idx as usize].clone().expect("planned target");
+                        let path = bases[&idx].clone();
                         let size = entries[idx as usize].size;
                         tokio::task::spawn_blocking(move || need_msg(idx, need, &path, size))
                             .await?
@@ -639,7 +709,10 @@ where
                         bail!("sender sent unrequested entry {idx}");
                     }
                     prog.set_current(&entry.path);
-                    match receive_file(&mut rd, mode, entry, target, prog).await? {
+                    let base = bases.get(&idx).map(|b| b.as_path());
+                    match receive_file(&mut rd, mode, entry, target, base, &opts.journal, prog)
+                        .await?
+                    {
                         Ok(wire) => {
                             summary.files_transferred += 1;
                             summary.bytes_sent += wire;
@@ -789,39 +862,89 @@ fn temp_path(target: &Path) -> PathBuf {
 /// Receives one file's data messages. The outer `Result` is a protocol or
 /// connection failure (abort the transfer); the inner one is a per-file
 /// failure (count it and carry on).
+/// Owns a file's temp data until it's moved into place. If the transfer
+/// stops first, for any reason, including the whole future being dropped
+/// on cancel or disconnect (when no cleanup code after an `.await` runs),
+/// the data is kept as the file's partial for resuming, and recorded in
+/// the journal. Empty temp files are just removed.
+struct TempGuard<'a> {
+    tmp: PathBuf,
+    target: PathBuf,
+    journal: &'a Mutex<Journal>,
+    armed: bool,
+}
+
+impl Drop for TempGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match std::fs::metadata(&self.tmp) {
+            Ok(md) if md.len() > 0 => {
+                let partial = partial_path(&self.target);
+                if std::fs::rename(&self.tmp, &partial).is_ok() {
+                    let mut j = self.journal.lock().unwrap();
+                    if !j.partials.contains(&partial) {
+                        j.partials.push(partial);
+                    }
+                    return;
+                }
+                let _ = std::fs::remove_file(&self.tmp);
+            }
+            _ => {
+                let _ = std::fs::remove_file(&self.tmp);
+            }
+        }
+    }
+}
+
 async fn receive_file<R: AsyncRead + Unpin>(
     rd: &mut R,
     mode: XferMode,
     entry: &FileEntry,
     target: &Path,
+    base: Option<&Path>,
+    journal: &Mutex<Journal>,
     prog: &Progress,
 ) -> Result<Result<u64>> {
-    let tmp = temp_path(target);
-    let res = receive_file_inner(rd, mode, entry, target, &tmp, prog).await;
-    let wire = match res {
-        Ok(Ok(w)) => w,
-        other => {
-            let _ = std::fs::remove_file(&tmp);
-            return other;
-        }
+    let mut guard = TempGuard {
+        tmp: temp_path(target),
+        target: target.to_path_buf(),
+        journal,
+        armed: true,
     };
-    let finalize = (|| -> Result<()> {
-        apply_metadata(&tmp, entry);
-        std::fs::rename(&tmp, target)
-            .with_context(|| format!("moving into place: {}", target.display()))?;
-        Ok(())
-    })();
-    if finalize.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let base = base.unwrap_or(target);
+    let wire = match receive_file_inner(rd, mode, entry, base, &guard.tmp, prog).await {
+        Ok(Ok(w)) => w,
+        other => return other, // the guard keeps or removes the temp data
+    };
+    let existed = target.exists();
+    apply_metadata(&guard.tmp, entry);
+    if let Err(e) = std::fs::rename(&guard.tmp, target) {
+        return Ok(Err(anyhow!("moving into place: {}: {e}", target.display())));
     }
-    Ok(finalize.map(|_| wire))
+    guard.armed = false;
+    // Done: any partial from an earlier attempt is no longer needed.
+    let partial = partial_path(target);
+    if std::fs::remove_file(&partial).is_ok() {
+        journal.lock().unwrap().partials.retain(|p| *p != partial);
+    }
+    if !existed {
+        journal
+            .lock()
+            .unwrap()
+            .created_files
+            .push(target.to_path_buf());
+    }
+    Ok(Ok(wire))
 }
 
 async fn receive_file_inner<R: AsyncRead + Unpin>(
     rd: &mut R,
     mode: XferMode,
     entry: &FileEntry,
-    target: &Path,
+    // The local file deltas/blocks apply to (destination or partial).
+    base: &Path,
     tmp: &Path,
     prog: &Progress,
 ) -> Result<Result<u64>> {
@@ -880,10 +1003,10 @@ async fn receive_file_inner<R: AsyncRead + Unpin>(
                     other => bail!("unexpected {other:?} during delta"),
                 }
             };
-            let (target, tmp) = (target.to_path_buf(), tmp.to_path_buf());
+            let (base, tmp) = (base.to_path_buf(), tmp.to_path_buf());
             let size = entry.size;
             let res = tokio::task::spawn_blocking(move || -> Result<()> {
-                let base = std::fs::read(&target)?;
+                let base = std::fs::read(&base)?;
                 let mut out = Vec::with_capacity(size as usize);
                 fast_rsync::apply_limited(&base, &delta, &mut out, (DELTA_MAX * 2) as usize)
                     .map_err(|e| anyhow!("applying delta: {e}"))?;
@@ -901,7 +1024,7 @@ async fn receive_file_inner<R: AsyncRead + Unpin>(
         }
         XferMode::Blocks => {
             let prepared = (|| -> Result<std::fs::File> {
-                std::fs::copy(target, tmp)?;
+                std::fs::copy(base, tmp)?;
                 Ok(std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -1033,6 +1156,7 @@ mod tests {
             ReceiveOptions {
                 dest: dest.to_path_buf(),
                 delete,
+                journal: Default::default(),
                 rename_existing_roots: false,
             },
             Arc::new(Progress::default()),
@@ -1101,6 +1225,152 @@ mod tests {
         assert!(out.join("readme.txt").exists());
     }
 
+    /// Runs a transfer that the receiver cancels once `after` bytes have
+    /// arrived. Returns the receiver's journal.
+    async fn cancelled_run(src: &Path, dest: &Path, after: u64) -> Arc<Mutex<Journal>> {
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let manifest = fsutil::build_manifest(&[src.to_path_buf()]).unwrap();
+        let sender = tokio::spawn(async move {
+            let _ = send(&mut a, manifest, Arc::new(Progress::default())).await;
+        });
+        let prog = Arc::new(Progress::default());
+        let p2 = prog.clone();
+        let watcher = tokio::spawn(async move {
+            while p2.done_bytes.load(Ordering::Relaxed) < after {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            p2.cancelled.store(true, Ordering::Relaxed);
+        });
+        let journal: Arc<Mutex<Journal>> = Default::default();
+        let res = receive(
+            &mut b,
+            ReceiveOptions {
+                dest: dest.to_path_buf(),
+                delete: false,
+                journal: journal.clone(),
+                rename_existing_roots: false,
+            },
+            prog,
+        )
+        .await;
+        assert!(res.is_err(), "transfer should have been cancelled");
+        watcher.abort();
+        drop(b);
+        let _ = sender.await;
+        journal
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_transfer_resumes_from_partial() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let dir = src.path().join("set");
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = pseudo_random(20 * 1024 * 1024, 3);
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+
+        let journal = cancelled_run(&dir, dst.path(), 2 * 1024 * 1024).await;
+        let target = dst.path().join("set/big.bin");
+        let partial = partial_path(&target);
+        assert!(
+            !target.exists(),
+            "an incomplete file is never moved into place"
+        );
+        let kept = std::fs::metadata(&partial).expect("partial kept").len();
+        assert!(
+            kept > 0 && kept < data.len() as u64,
+            "partial has {kept} bytes"
+        );
+        {
+            let j = journal.lock().unwrap();
+            assert_eq!(j.partials, vec![partial.clone()]);
+            assert_eq!(j.created_dirs, vec![dst.path().join("set")]);
+        }
+
+        // Resume: only (roughly) the missing part is sent.
+        let s = sync_dirs(std::slice::from_ref(&dir), dst.path(), false).await;
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert!(!partial.exists(), "partial removed once complete");
+        let remaining = data.len() as u64 - kept;
+        assert!(
+            s.bytes_sent < remaining + 1024 * 1024,
+            "resume sent {} bytes for {remaining} missing",
+            s.bytes_sent
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_transfer_keeps_partial() {
+        // The whole receive future dropped mid-file (disconnect, or the
+        // cancel watchdog giving up): no code after an await runs, so only
+        // the drop guard can keep the data.
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let file = src.path().join("big.bin");
+        std::fs::write(&file, pseudo_random(20 * 1024 * 1024, 5)).unwrap();
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let manifest = fsutil::build_manifest(std::slice::from_ref(&file)).unwrap();
+        let sender = tokio::spawn(async move {
+            let _ = send(&mut a, manifest, Arc::new(Progress::default())).await;
+        });
+        let prog = Arc::new(Progress::default());
+        let journal: Arc<Mutex<Journal>> = Default::default();
+        let fut = receive(
+            &mut b,
+            ReceiveOptions {
+                dest: dst.path().to_path_buf(),
+                delete: false,
+                journal: journal.clone(),
+                rename_existing_roots: false,
+            },
+            prog.clone(),
+        );
+        let p2 = prog.clone();
+        tokio::select! {
+            _ = fut => panic!("should not finish"),
+            _ = async { while p2.done_bytes.load(Ordering::Relaxed) < 2 << 20 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await; } } => {}
+        }
+        drop(b);
+        let _ = sender.await;
+        let partial = partial_path(&dst.path().join("big.bin"));
+        assert!(std::fs::metadata(&partial).unwrap().len() > 0);
+        assert_eq!(journal.lock().unwrap().partials, vec![partial]);
+        // No stray temp files.
+        let names: Vec<String> = std::fs::read_dir(dst.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![".big.bin.filesync-partial".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_removes_only_what_the_transfer_created() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let dir = src.path().join("set");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a-small.txt"), b"small").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"new version").unwrap();
+        std::fs::write(dir.join("sub/z-big.bin"), pseudo_random(20 << 20, 9)).unwrap();
+        // A file the receiver already had: an update must never be undone.
+        std::fs::create_dir_all(dst.path().join("set")).unwrap();
+        std::fs::write(dst.path().join("set/keep.txt"), b"old").unwrap();
+
+        let journal = cancelled_run(&dir, dst.path(), 2 << 20).await;
+        assert!(dst.path().join("set/a-small.txt").exists());
+        let removed = journal.lock().unwrap().discard();
+        assert!(removed >= 3, "removed {removed}");
+        assert!(!dst.path().join("set/a-small.txt").exists());
+        assert!(!dst.path().join("set/sub").exists());
+        assert!(!partial_path(&dst.path().join("set/sub/z-big.bin")).exists());
+        assert!(
+            dst.path().join("set/keep.txt").exists(),
+            "pre-existing file kept"
+        );
+        assert!(journal.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn block_mode_patches_in_place() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1141,7 +1411,8 @@ mod tests {
             let Msg::FileBegin { mode, .. } = expect_msg(&mut b).await.unwrap() else {
                 panic!()
             };
-            let wire = receive_file(&mut b, mode, &entry, &dst_f, &prog)
+            let journal = Mutex::new(Journal::default());
+            let wire = receive_file(&mut b, mode, &entry, &dst_f, None, &journal, &prog)
                 .await
                 .unwrap()
                 .unwrap();

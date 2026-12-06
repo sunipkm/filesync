@@ -14,6 +14,7 @@ mod ipc;
 #[cfg(target_os = "macos")]
 mod macos;
 mod node;
+mod notify;
 mod power;
 mod protocol;
 mod sync;
@@ -75,6 +76,20 @@ enum Cmd {
         device: String,
         #[arg(default_value = "")]
         path: String,
+        /// Include hidden files.
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Search a paired device's shared folders by name.
+    Find {
+        device: String,
+        query: String,
+        /// Only below this remote folder, e.g. "Home/Documents".
+        #[arg(long = "in", default_value = "")]
+        path: String,
+        /// Include hidden files and folders.
+        #[arg(short, long)]
+        all: bool,
     },
     /// Send files/folders to a device. Paired devices take `--to`; unpaired
     /// ones are asked to accept and pick where the files go.
@@ -413,6 +428,7 @@ async fn one_shot(node: Arc<Node>, cmd: Cmd) -> Result<()> {
             | Cmd::Push { .. }
             | Cmd::Pull { .. }
             | Cmd::Msg { .. }
+            | Cmd::Find { .. }
     );
     if needs_discovery && let Err(e) = discovery::start(&node, None) {
         log::warn!("mDNS unavailable: {e:#}");
@@ -485,7 +501,29 @@ async fn one_shot_inner(node: &Arc<Node>, cmd: Cmd) -> Result<()> {
             let id = paired_id(node, &device)?;
             node.unpair(&id)?;
         }
-        Cmd::Ls { device, path } => {
+        Cmd::Find {
+            device,
+            query,
+            path,
+            all,
+        } => {
+            let id = paired_id(node, &device)?;
+            wait_for(node, &id, 1.0).await;
+            let (hits, truncated) = node.search(&id, &path, &query, all).await?;
+            for h in &hits {
+                let size = if h.entry.is_dir {
+                    String::new()
+                } else {
+                    fsutil::human_bytes(h.entry.size)
+                };
+                let slash = if h.entry.is_dir { "/" } else { "" };
+                println!("{size:>10}  {}{slash}", h.path);
+            }
+            if truncated {
+                eprintln!("(stopped after {} matches)", hits.len());
+            }
+        }
+        Cmd::Ls { device, path, all } => {
             let id = paired_id(node, &device)?;
             if !node
                 .config
@@ -496,7 +534,12 @@ async fn one_shot_inner(node: &Arc<Node>, cmd: Cmd) -> Result<()> {
             {
                 wait_for(node, &id, 3.0).await;
             }
-            for e in node.list(&id, &path).await? {
+            for e in node
+                .list(&id, &path)
+                .await?
+                .into_iter()
+                .filter(|e| all || !e.hidden)
+            {
                 if e.is_dir {
                     println!("{:>10}  {}/", "", e.name);
                 } else {

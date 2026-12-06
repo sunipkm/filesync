@@ -92,8 +92,177 @@ pub fn list_shares(cfg: &Config) -> Vec<DirEntry> {
             is_dir: true,
             size: 0,
             mtime: 0,
+            hidden: false,
         })
         .collect()
+}
+
+/// Whether a file is hidden by its own platform's conventions: dotfiles
+/// everywhere, plus the hidden attribute on Windows and the `UF_HIDDEN`
+/// flag on macOS (e.g. `~/Library`).
+pub fn is_hidden(name: &str, md: &std::fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if md.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        if md.st_flags() & UF_HIDDEN != 0 {
+            return true;
+        }
+    }
+    let _ = md;
+    false
+}
+
+fn dir_entry(name: String, md: &std::fs::Metadata) -> DirEntry {
+    DirEntry {
+        hidden: is_hidden(&name, md),
+        is_dir: md.is_dir(),
+        size: if md.is_dir() { 0 } else { md.len() },
+        mtime: mtime(md).0,
+        name,
+    }
+}
+
+pub const SEARCH_MAX_HITS: usize = 1000;
+pub const SEARCH_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Recursive, case-insensitive name search below each `(remote prefix,
+/// local dir)` root. Never follows symlinks; skips hidden folders unless
+/// `include_hidden`. Stops at [`SEARCH_MAX_HITS`] or [`SEARCH_MAX_TIME`]
+/// and reports whether it was cut short.
+pub fn search(
+    roots: &[(String, PathBuf)],
+    query: &str,
+    include_hidden: bool,
+) -> (Vec<crate::protocol::SearchHit>, bool) {
+    let q = query.to_lowercase();
+    let deadline = std::time::Instant::now() + SEARCH_MAX_TIME;
+    let mut hits = Vec::new();
+    for (prefix, dir) in roots {
+        let mut walker = walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .min_depth(1)
+            .into_iter();
+        while let Some(item) = walker.next() {
+            if std::time::Instant::now() > deadline || hits.len() >= SEARCH_MAX_HITS {
+                return (hits, true);
+            }
+            let Ok(item) = item else { continue };
+            if item.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(md) = item.metadata() else { continue };
+            let name = item.file_name().to_string_lossy().into_owned();
+            if is_hidden(&name, &md) && !include_hidden {
+                if md.is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if !name.to_lowercase().contains(&q) {
+                continue;
+            }
+            let Ok(rel) = item.path().strip_prefix(dir) else {
+                continue;
+            };
+            let mut path = prefix.trim_end_matches('/').to_string();
+            for comp in rel.components() {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(&comp.as_os_str().to_string_lossy());
+            }
+            hits.push(crate::protocol::SearchHit {
+                path,
+                entry: dir_entry(name, &md),
+            });
+        }
+    }
+    (hits, false)
+}
+
+/// What kind of thing a file is, from its extension: for the Kind column
+/// and grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Archive,
+    Code,
+    Other,
+}
+
+impl Kind {
+    pub fn of(name: &str, is_dir: bool) -> Kind {
+        if is_dir {
+            return Kind::Folder;
+        }
+        let ext = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+            _ => return Kind::Other,
+        };
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff"
+            | "svg" | "raw" | "cr2" | "nef" | "dng" | "psd" | "ico" => Kind::Image,
+            "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" => {
+                Kind::Video
+            }
+            "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aiff" | "aif" | "wma" => {
+                Kind::Audio
+            }
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+            | "txt" | "md" | "rtf" | "csv" | "pages" | "numbers" | "key" | "epub" | "tex" => {
+                Kind::Document
+            }
+            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "dmg" | "iso"
+            | "pkg" | "deb" | "rpm" | "msi" => Kind::Archive,
+            "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "py" | "js" | "ts" | "tsx" | "jsx" | "go"
+            | "java" | "kt" | "swift" | "rb" | "php" | "sh" | "zsh" | "ps1" | "toml" | "yaml"
+            | "yml" | "json" | "xml" | "html" | "css" | "sql" | "lua" | "cs" => Kind::Code,
+            _ => Kind::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Folder => "Folder",
+            Kind::Image => "Image",
+            Kind::Video => "Video",
+            Kind::Audio => "Audio",
+            Kind::Document => "Document",
+            Kind::Archive => "Archive",
+            Kind::Code => "Code",
+            Kind::Other => "File",
+        }
+    }
+
+    /// Plural heading for grouping.
+    pub fn group_label(self) -> &'static str {
+        match self {
+            Kind::Folder => "Folders",
+            Kind::Image => "Images",
+            Kind::Video => "Videos",
+            Kind::Audio => "Audio",
+            Kind::Document => "Documents",
+            Kind::Archive => "Archives",
+            Kind::Code => "Code",
+            Kind::Other => "Other",
+        }
+    }
 }
 
 pub fn list_dir(dir: &Path) -> Result<Vec<DirEntry>> {
@@ -104,12 +273,10 @@ pub fn list_dir(dir: &Path) -> Result<Vec<DirEntry>> {
         if md.file_type().is_symlink() {
             continue;
         }
-        out.push(DirEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            is_dir: md.is_dir(),
-            size: if md.is_dir() { 0 } else { md.len() },
-            mtime: mtime(&md).0,
-        });
+        out.push(dir_entry(
+            entry.file_name().to_string_lossy().into_owned(),
+            &md,
+        ));
     }
     out.sort_by(|a, b| {
         b.is_dir
@@ -333,6 +500,54 @@ mod tests {
         std::os::unix::fs::symlink("/tmp", dir.path().join("link")).unwrap();
         assert!(safe_join(dir.path(), "link/x").is_err());
         assert!(safe_join(dir.path(), "real/x").is_ok());
+    }
+
+    #[test]
+    fn search_finds_names_and_skips_hidden_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("Projects/report-draft")).unwrap();
+        std::fs::create_dir_all(d.join(".cache/report-old")).unwrap();
+        std::fs::write(d.join("Projects/Q3 Report.pdf"), b"x").unwrap();
+        std::fs::write(d.join("Projects/.report.swp"), b"x").unwrap();
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let roots = vec![("Home".to_string(), d.to_path_buf())];
+
+        let (hits, truncated) = search(&roots, "REPORT", false);
+        let mut paths: Vec<_> = hits.iter().map(|h| h.path.as_str()).collect();
+        paths.sort();
+        assert!(!truncated);
+        assert_eq!(
+            paths,
+            ["Home/Projects/Q3 Report.pdf", "Home/Projects/report-draft"]
+        );
+
+        let (hits, _) = search(&roots, "report", true);
+        assert_eq!(hits.len(), 4, "hidden entries included on request");
+        // Found inside a hidden folder only when hidden items are requested.
+        assert!(hits.iter().any(|h| h.path == "Home/.cache/report-old"));
+        assert!(
+            hits.iter()
+                .any(|h| h.entry.hidden && h.path == "Home/Projects/.report.swp")
+        );
+    }
+
+    #[test]
+    fn dotfiles_are_hidden_and_kinds_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), b"x").unwrap();
+        std::fs::write(dir.path().join("visible"), b"x").unwrap();
+        let listing = list_dir(dir.path()).unwrap();
+        let hidden: Vec<_> = listing
+            .iter()
+            .map(|e| (e.name.as_str(), e.hidden))
+            .collect();
+        assert!(hidden.contains(&(".env", true)));
+        assert!(hidden.contains(&("visible", false)));
+        assert_eq!(Kind::of("Trip.JPG", false), Kind::Image);
+        assert_eq!(Kind::of("src", true), Kind::Folder);
+        assert_eq!(Kind::of(".bashrc", false), Kind::Other);
+        assert_eq!(Kind::of("a.tar.gz", false), Kind::Archive);
     }
 
     #[test]

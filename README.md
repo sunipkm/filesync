@@ -107,6 +107,14 @@ The default port is **47821, TCP and UDP**: allow both through the firewall on m
 that should receive. Config and identity live in the OS config directory (`filesync id` shows
 where). Set `FILESYNC_HOME` to run several independent instances on one machine.
 
+## Notifications
+
+When the window isn't in front, chat messages, pair requests, incoming file offers, and finished or
+stopped transfers appear as native notifications: Notification Center on macOS, toasts on Windows,
+and the desktop's notification daemon on Linux. Clicking one opens the matching chat, the Transfers
+tab, or the pending request. While the window is in front, in-app pop-ups are used instead. macOS
+asks for permission on first launch and needs the app bundle (`cargo run` uses in-app pop-ups only).
+
 ## Platform notes
 
 - **macOS**: the context-menu entry is a Finder Quick Action (right-click → Quick

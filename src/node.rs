@@ -111,6 +111,30 @@ pub struct Transfer {
     pub transport: Mutex<Option<transport::Kind>>,
     /// Held while the transfer runs (see `power.rs`).
     activity: Mutex<Option<crate::power::Activity>>,
+    /// What an incoming transfer created here, for discarding it if it's
+    /// interrupted.
+    pub journal: Arc<Mutex<sync::Journal>>,
+    /// How to run a transfer this device started again.
+    pub resume: Option<ResumeSpec>,
+}
+
+/// Enough to re-run an interrupted transfer this device started. Files
+/// already complete are skipped and partial ones continue where they
+/// stopped (see `sync::partial_path`).
+#[derive(Debug, Clone)]
+pub enum ResumeSpec {
+    Push {
+        target: Target,
+        sources: Vec<PathBuf>,
+        dest: Option<String>,
+        delete: bool,
+    },
+    Pull {
+        peer_id: String,
+        paths: Vec<String>,
+        dest: PathBuf,
+        delete: bool,
+    },
 }
 
 impl Transfer {
@@ -136,6 +160,15 @@ pub enum UiEvent {
     Send(Vec<PathBuf>),
     /// A chat message arrived from this device.
     Chat(String),
+    /// A notification was clicked: open this conversation / Transfers.
+    OpenChat(String),
+    OpenTransfers,
+    /// A transfer ended; shown as a notification if the window isn't in
+    /// front (the Transfers tab already shows it otherwise).
+    TransferFinished {
+        title: String,
+        body: String,
+    },
 }
 
 type Hook<T> = Mutex<Option<Arc<dyn Fn(T) + Send + Sync>>>;
@@ -478,6 +511,39 @@ impl Node {
                 Some(s) => s,
                 None => return Ok(()),
             },
+            Request::Search {
+                path,
+                query,
+                include_hidden,
+            } => {
+                if !paired {
+                    reject(&mut stream, "not paired").await?;
+                } else {
+                    let cfg = self.config.lock().unwrap().clone();
+                    let roots: Result<Vec<(String, PathBuf)>> = if path.trim_matches('/').is_empty()
+                    {
+                        Ok(cfg
+                            .shares
+                            .iter()
+                            .map(|s| (s.name.clone(), s.path.clone()))
+                            .collect())
+                    } else {
+                        fsutil::resolve_share_path(&cfg, &path, false)
+                            .map(|p| vec![(path.trim_matches('/').to_string(), p)])
+                    };
+                    match roots {
+                        Ok(roots) => {
+                            let (hits, truncated) = tokio::task::spawn_blocking(move || {
+                                fsutil::search(&roots, &query, include_hidden)
+                            })
+                            .await?;
+                            write_msg(&mut stream, &Msg::SearchResults { hits, truncated }).await?;
+                        }
+                        Err(e) => write_msg(&mut stream, &Msg::Error(format!("{e:#}"))).await?,
+                    }
+                }
+                stream
+            }
             Request::ChatText { id, ts, text } => {
                 if !paired {
                     reject(&mut stream, "not paired").await?;
@@ -690,12 +756,14 @@ impl Node {
             dest.display()
         ));
         let prog = t.progress.clone();
+        let journal = t.journal.clone();
         self.run_transfer(&t, async move {
             let res = sync::receive(
                 &mut tls,
                 ReceiveOptions {
                     dest,
                     delete,
+                    journal,
                     rename_existing_roots: rename_roots,
                 },
                 prog,
@@ -948,7 +1016,39 @@ impl Node {
         }
     }
 
+    pub async fn search(
+        &self,
+        peer_id: &str,
+        path: &str,
+        query: &str,
+        include_hidden: bool,
+    ) -> Result<(Vec<crate::protocol::SearchHit>, bool)> {
+        let mut tls = self.connect(&Target::Device(peer_id.to_string())).await?;
+        let req = Request::Search {
+            path: path.to_string(),
+            query: query.to_string(),
+            include_hidden,
+        };
+        write_msg(&mut tls, &Msg::Request(req)).await?;
+        let reply = expect_msg(&mut tls).await;
+        tls.finish().await;
+        match reply? {
+            Msg::SearchResults { hits, truncated } => Ok((hits, truncated)),
+            other => bail!("unexpected reply {other:?}"),
+        }
+    }
+
     fn new_transfer(&self, direction: Direction, peer: &str, label: String) -> Arc<Transfer> {
+        self.new_transfer_with(direction, peer, label, None)
+    }
+
+    fn new_transfer_with(
+        &self,
+        direction: Direction,
+        peer: &str,
+        label: String,
+        resume: Option<ResumeSpec>,
+    ) -> Arc<Transfer> {
         let t = Arc::new(Transfer {
             direction,
             peer: peer.to_string(),
@@ -957,6 +1057,8 @@ impl Node {
             state: Mutex::new(TransferState::Waiting("Preparing…".into())),
             transport: Mutex::new(None),
             activity: Mutex::new(Some(crate::power::Activity::begin("Transferring files"))),
+            journal: Default::default(),
+            resume,
         });
         self.transfers.lock().unwrap().push(t.clone());
         self.notify();
@@ -966,6 +1068,10 @@ impl Node {
     fn finish(&self, t: &Transfer, res: Result<Summary>) {
         t.activity.lock().unwrap().take();
         t.progress.mark_ended();
+        if res.is_ok() {
+            // Complete: nothing to discard.
+            *t.journal.lock().unwrap() = sync::Journal::default();
+        }
         match res {
             Ok(s) => {
                 let verb = match t.direction {
@@ -987,13 +1093,37 @@ impl Node {
                 }
                 msg += ")";
                 self.log(msg);
+                let title = match t.direction {
+                    Direction::Outgoing => format!("Sent {}", t.label),
+                    Direction::Incoming => format!("Received {}", t.label),
+                };
+                let mut body = format!(
+                    "{} {} · {}",
+                    match t.direction {
+                        Direction::Outgoing => "to",
+                        Direction::Incoming => "from",
+                    },
+                    t.peer,
+                    fsutil::human_bytes(s.bytes_logical)
+                );
+                if s.files_failed > 0 {
+                    body += &format!(" · {} failed", s.files_failed);
+                }
                 t.set(TransferState::Done(s));
+                self.push_ui_event(UiEvent::TransferFinished { title, body });
             }
             Err(e) => {
                 log::debug!("transfer of {} with {} failed: {e:#}", t.label, t.peer);
                 let msg = describe_failure(&e, &t.peer);
                 self.log(format!("{}: {msg}", t.label));
-                t.set(TransferState::Failed(msg));
+                t.set(TransferState::Failed(msg.clone()));
+                // The user cancelled it themselves: no need to tell them.
+                if !t.progress.is_cancelled() {
+                    self.push_ui_event(UiEvent::TransferFinished {
+                        title: format!("{} stopped", t.label),
+                        body: msg,
+                    });
+                }
             }
         }
         self.notify();
@@ -1020,7 +1150,18 @@ impl Node {
                 })
                 .collect::<Vec<_>>(),
         );
-        let t = self.new_transfer(Direction::Outgoing, &self.target_label(&target), label);
+        let spec = ResumeSpec::Push {
+            target: target.clone(),
+            sources: sources.clone(),
+            dest: dest.clone(),
+            delete,
+        };
+        let t = self.new_transfer_with(
+            Direction::Outgoing,
+            &self.target_label(&target),
+            label,
+            Some(spec),
+        );
         let node = self.clone();
         let t2 = t.clone();
         self.rt.spawn(async move {
@@ -1028,6 +1169,44 @@ impl Node {
                 .await;
         });
         t
+    }
+
+    /// Re-runs an interrupted transfer this device started, replacing its
+    /// row. Completed files are skipped; partial ones continue.
+    pub fn resume_transfer(self: &Arc<Self>, t: &Arc<Transfer>) -> Option<Arc<Transfer>> {
+        let spec = t.resume.clone()?;
+        self.transfers
+            .lock()
+            .unwrap()
+            .retain(|x| !Arc::ptr_eq(x, t));
+        Some(match spec {
+            ResumeSpec::Push {
+                target,
+                sources,
+                dest,
+                delete,
+            } => self.start_push(target, sources, dest, delete),
+            ResumeSpec::Pull {
+                peer_id,
+                paths,
+                dest,
+                delete,
+            } => self.start_pull(peer_id, paths, dest, delete),
+        })
+    }
+
+    /// Deletes what an interrupted incoming transfer created here (new
+    /// files and folders, partial files). Returns how many were removed.
+    pub fn discard_transfer(&self, t: &Transfer) -> usize {
+        let n = t.journal.lock().unwrap().discard();
+        if let TransferState::Failed(why) = t.state() {
+            t.set(TransferState::Failed(format!(
+                "{why} · received files removed"
+            )));
+        }
+        self.log(format!("Discarded {} ({n} items removed)", t.label));
+        self.notify();
+        n
     }
 
     async fn push(
@@ -1113,12 +1292,20 @@ impl Node {
                     .to_string()
             })
             .collect();
+        let spec = ResumeSpec::Pull {
+            peer_id: peer_id.clone(),
+            paths: paths.clone(),
+            dest: local_dest.clone(),
+            delete,
+        };
         let target = Target::Device(peer_id);
-        let t = self.new_transfer(
+        let t = self.new_transfer_with(
             Direction::Incoming,
             &self.target_label(&target),
             label(&names),
+            Some(spec),
         );
+        let journal = t.journal.clone();
         let node = self.clone();
         let t2 = t.clone();
         self.rt.spawn(async move {
@@ -1138,6 +1325,7 @@ impl Node {
                         ReceiveOptions {
                             dest: local_dest,
                             delete,
+                            journal,
                             rename_existing_roots: false,
                         },
                         t2.progress.clone(),
@@ -1664,6 +1852,17 @@ async fn receive_blob(
     prog.total_bytes.store(size, Ordering::Relaxed);
     prog.mark_started();
     let tmp = target.with_extension("filesync-part");
+    // Removes the temp file however this ends, including the future being
+    // dropped on cancel/disconnect (chat attachments are simply re-sent).
+    struct RemoveOnDrop<'a>(&'a std::path::Path, bool);
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let mut guard = RemoveOnDrop(&tmp, true);
     let res = async {
         let mut f = std::fs::File::create(&tmp)?;
         let mut hasher = blake3::Hasher::new();
@@ -1689,9 +1888,7 @@ async fn receive_blob(
         anyhow::Ok(())
     }
     .await;
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    guard.1 = res.is_err();
     res
 }
 

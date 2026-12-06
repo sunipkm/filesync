@@ -70,7 +70,11 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
                 crate::macos::on_dock_reopen(move || n.push_ui_event(UiEvent::Show));
             }
             let tray = tray::build();
-            Ok(Box::new(App::new(node, tray)))
+            // Native notifications: set up on the main thread.
+            let permission = crate::notify::init(&node);
+            let mut app = App::new(node, tray);
+            app.notify_permission = permission;
+            Ok(Box::new(app))
         }),
     )
 }
@@ -135,12 +139,82 @@ fn header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
 
 // ─────────────────────────── remote browser ───────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Kind,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupBy {
+    None,
+    Kind,
+    Modified,
+    Size,
+    Name,
+}
+
+impl GroupBy {
+    fn label(self) -> &'static str {
+        match self {
+            GroupBy::None => "None",
+            GroupBy::Kind => "Kind",
+            GroupBy::Modified => "Date Modified",
+            GroupBy::Size => "Size",
+            GroupBy::Name => "Name",
+        }
+    }
+}
+
+/// How listings are shown; shared by every device you browse.
+#[derive(Clone, Copy)]
+struct ViewOpts {
+    show_hidden: bool,
+    sort: SortKey,
+    ascending: bool,
+    group: GroupBy,
+}
+
+impl Default for ViewOpts {
+    fn default() -> Self {
+        ViewOpts {
+            show_hidden: false,
+            sort: SortKey::Name,
+            ascending: true,
+            group: GroupBy::None,
+        }
+    }
+}
+
+/// One table row: a directory entry, or a search hit with its location.
+#[derive(Clone)]
+struct Row {
+    full: String,
+    entry: DirEntry,
+    /// Search results: the folder it's in, relative to the browsed folder.
+    location: Option<String>,
+}
+
+type SearchResult = Result<(Vec<crate::protocol::SearchHit>, bool), String>;
+
+struct Search {
+    query: String,
+    pending: Option<Slot<SearchResult>>,
+    result: Option<SearchResult>,
+}
+
 struct RemoteBrowser {
     peer_id: String,
     path: String,
     listing: Option<Result<Vec<DirEntry>, String>>,
     pending: Option<Slot<Result<Vec<DirEntry>, String>>>,
     selected: BTreeSet<String>,
+    /// Live filter of the current folder (the search box's text).
+    filter: String,
+    /// Recursive search below `path`, when one has been run.
+    search: Option<Search>,
 }
 
 impl RemoteBrowser {
@@ -151,6 +225,8 @@ impl RemoteBrowser {
             listing: None,
             pending: None,
             selected: BTreeSet::new(),
+            filter: String::new(),
+            search: None,
         };
         b.load(node);
         b
@@ -170,13 +246,47 @@ impl RemoteBrowser {
     fn cd(&mut self, node: &Arc<Node>, path: String) {
         self.path = path;
         self.listing = None;
+        self.filter.clear();
+        self.search = None;
         self.load(node);
+    }
+
+    fn start_search(&mut self, node: &Arc<Node>, include_hidden: bool) {
+        let query = self.filter.trim().to_string();
+        if query.is_empty() {
+            self.search = None;
+            return;
+        }
+        let (n, id, p, q) = (
+            node.clone(),
+            self.peer_id.clone(),
+            self.path.clone(),
+            query.clone(),
+        );
+        let slot = spawn_into(node, async move {
+            n.search(&id, &p, &q, include_hidden).await.map_err(|e| {
+                let name = n.device_name(&id).unwrap_or_default();
+                crate::node::describe_failure(&e, &name)
+            })
+        });
+        self.selected.clear();
+        self.search = Some(Search {
+            query,
+            pending: Some(slot),
+            result: None,
+        });
     }
 
     fn poll(&mut self) {
         if let Some(r) = self.pending.as_ref().and_then(take) {
             self.listing = Some(r);
             self.pending = None;
+        }
+        if let Some(s) = self.search.as_mut()
+            && let Some(r) = s.pending.as_ref().and_then(take)
+        {
+            s.result = Some(r);
+            s.pending = None;
         }
     }
 
@@ -188,12 +298,57 @@ impl RemoteBrowser {
         }
     }
 
-    fn selected_bytes(&self) -> u64 {
-        match &self.listing {
-            Some(Ok(entries)) => entries
+    /// The rows to show: the listing (live-filtered) or search results,
+    /// minus hidden items unless they're shown. `None` while loading.
+    fn rows(&self, opts: &ViewOpts, dirs_only: bool) -> Option<Result<Vec<Row>, String>> {
+        let rows: Vec<Row> = match &self.search {
+            Some(s) => match s.result.as_ref()? {
+                Err(e) => return Some(Err(e.clone())),
+                Ok((hits, _)) => hits
+                    .iter()
+                    .map(|h| {
+                        let parent = h.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        let rel = parent
+                            .strip_prefix(self.path.as_str())
+                            .map(|r| r.trim_start_matches('/'))
+                            .unwrap_or(parent);
+                        Row {
+                            full: h.path.clone(),
+                            entry: h.entry.clone(),
+                            location: Some(rel.to_string()),
+                        }
+                    })
+                    .collect(),
+            },
+            None => match self.listing.as_ref()? {
+                Err(e) => return Some(Err(e.clone())),
+                Ok(entries) => {
+                    let q = self.filter.trim().to_lowercase();
+                    entries
+                        .iter()
+                        .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
+                        .map(|e| Row {
+                            full: self.join(&e.name),
+                            entry: e.clone(),
+                            location: None,
+                        })
+                        .collect()
+                }
+            },
+        };
+        Some(Ok(rows
+            .into_iter()
+            .filter(|r| opts.show_hidden || !r.entry.hidden)
+            .filter(|r| r.entry.is_dir || !dirs_only)
+            .collect()))
+    }
+
+    fn selected_bytes(&self, opts: &ViewOpts) -> u64 {
+        match self.rows(opts, false) {
+            Some(Ok(rows)) => rows
                 .iter()
-                .filter(|e| self.selected.contains(&self.join(&e.name)))
-                .map(|e| e.size)
+                .filter(|r| self.selected.contains(&r.full))
+                .map(|r| r.entry.size)
                 .sum(),
             _ => 0,
         }
@@ -245,27 +400,144 @@ impl RemoteBrowser {
         }
     }
 
+    /// Search box, Search Subfolders, Group By and Hidden Files.
+    fn toolbar(&mut self, ui: &mut Ui, node: &Arc<Node>, opts: &mut ViewOpts) {
+        ui.horizontal(|ui| {
+            ui.label(theme::icon(ic::MAGNIFYING_GLASS).color(TEXT_FAINT));
+            // Leave room for the buttons and the right-hand controls.
+            let w = (ui.available_width() - 520.0).clamp(140.0, 320.0);
+            let resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Filter; Enter searches subfolders")
+                        .desired_width(w),
+                )
+                .on_hover_text("Type to filter this folder; press Enter to search all subfolders");
+            if resp.changed() && self.search.is_some() {
+                // Editing the query leaves the results for the live filter.
+                self.search = None;
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let has_query = !self.filter.trim().is_empty();
+            if ui
+                .add_enabled(has_query, egui::Button::new("Search Subfolders"))
+                .clicked()
+                || (enter && has_query)
+            {
+                self.start_search(node, opts.show_hidden);
+            }
+            if !self.filter.is_empty()
+                && ui
+                    .add(theme::ghost_icon(ic::X))
+                    .on_hover_text("Clear")
+                    .clicked()
+            {
+                self.filter.clear();
+                self.search = None;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut opts.show_hidden, "Hidden Files");
+                ui.add_space(8.0);
+                egui::ComboBox::from_id_salt("group_by")
+                    .selected_text(opts.group.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for g in [
+                            GroupBy::None,
+                            GroupBy::Kind,
+                            GroupBy::Modified,
+                            GroupBy::Size,
+                            GroupBy::Name,
+                        ] {
+                            ui.selectable_value(&mut opts.group, g, g.label());
+                        }
+                    });
+                ui.label(dim("Group by"));
+            });
+        });
+        if let Some(s) = &self.search {
+            ui.horizontal(|ui| match (&s.pending, &s.result) {
+                (Some(_), _) => {
+                    ui.spinner();
+                    ui.label(dim(format!("Searching for “{}”", s.query)));
+                }
+                (None, Some(Ok((hits, truncated)))) => {
+                    let place = if self.path.is_empty() {
+                        "all shared folders".to_string()
+                    } else {
+                        self.path.clone()
+                    };
+                    let mut t = format!(
+                        "{} for “{}” in {place}",
+                        plural(hits.len() as u64, "result"),
+                        s.query
+                    );
+                    if *truncated {
+                        t += " (showing the first matches)";
+                    }
+                    ui.label(dim(t));
+                }
+                _ => {}
+            });
+        }
+    }
+
     /// The listing as a table. `dirs_only` hides files (destination
-    /// picking); `selectable` adds checkboxes (pulling).
-    fn table(&mut self, ui: &mut Ui, node: &Arc<Node>, dirs_only: bool, selectable: bool) {
+    /// picking); `selectable` adds checkboxes (pulling). Column headers sort.
+    fn table(
+        &mut self,
+        ui: &mut Ui,
+        node: &Arc<Node>,
+        opts: &mut ViewOpts,
+        dirs_only: bool,
+        selectable: bool,
+    ) {
         self.poll();
+        const KIND_W: f32 = 90.0;
         const SIZE_W: f32 = 80.0;
         const DATE_W: f32 = 130.0;
         let show_meta = !dirs_only;
         let mut go: Option<String> = None;
 
-        // Column header.
+        // Column headers: click to sort, again to reverse.
+        let mut header = |ui: &mut Ui, key: SortKey, text: &str, w: Option<f32>| {
+            let active = opts.sort == key;
+            let arrow = match (active, opts.ascending) {
+                (false, _) => "",
+                (true, true) => " ▲",
+                (true, false) => " ▼",
+            };
+            let label = RichText::new(format!("{text}{arrow}"))
+                .small()
+                .color(if active { TEXT_DIM } else { TEXT_FAINT });
+            let l = Label::new(label).sense(Sense::click());
+            let r = match w {
+                Some(w) => ui.add_sized([w, 16.0], l),
+                None => ui.add(l),
+            }
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
+                if active {
+                    opts.ascending = !opts.ascending;
+                } else {
+                    opts.sort = key;
+                    opts.ascending = !matches!(key, SortKey::Size | SortKey::Modified);
+                }
+            }
+        };
         ui.horizontal(|ui| {
             ui.add_space(10.0);
             if selectable {
                 ui.add_space(26.0);
             }
-            ui.label(faint("NAME"));
+            ui.add_space(24.0);
+            header(ui, SortKey::Name, "NAME", None);
             if show_meta {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
-                    ui.add_sized([DATE_W, 16.0], Label::new(faint("MODIFIED")));
-                    ui.add_sized([SIZE_W, 16.0], Label::new(faint("SIZE")));
+                    header(ui, SortKey::Modified, "MODIFIED", Some(DATE_W));
+                    header(ui, SortKey::Size, "SIZE", Some(SIZE_W));
+                    header(ui, SortKey::Kind, "KIND", Some(KIND_W));
                 });
             }
         });
@@ -275,7 +547,7 @@ impl RemoteBrowser {
             egui::Stroke::new(1.0, BORDER),
         );
 
-        let entries = match &self.listing {
+        let rows = match self.rows(opts, dirs_only) {
             None => {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -286,95 +558,263 @@ impl RemoteBrowser {
             }
             Some(Err(e)) => {
                 ui.add_space(8.0);
-                ui.colored_label(DANGER, e.as_str());
+                ui.colored_label(DANGER, e);
                 return;
             }
-            Some(Ok(entries)) => entries
-                .iter()
-                .filter(|e| e.is_dir || !dirs_only)
-                .cloned()
-                .collect::<Vec<_>>(),
+            Some(Ok(rows)) => rows,
         };
-        let at_root = self.path.is_empty();
-        if entries.is_empty() {
+        let at_root = self.path.is_empty() && self.search.is_none();
+        if rows.is_empty() {
             ui.add_space(8.0);
-            ui.label(dim("Empty"));
+            ui.label(dim(if self.search.is_some() || !self.filter.is_empty() {
+                "No matches"
+            } else {
+                "Empty"
+            }));
         }
+        let groups = arrange(rows, opts);
+        let grouped = opts.group != GroupBy::None;
         egui::ScrollArea::vertical()
             .id_salt(("remote_table", dirs_only))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for e in &entries {
-                    let full = self.join(&e.name);
-                    theme::row(ui, 30.0, |ui| {
-                        if selectable {
-                            let mut on = self.selected.contains(&full);
-                            if ui.checkbox(&mut on, "").changed() {
-                                if on {
-                                    self.selected.insert(full.clone());
-                                } else {
-                                    self.selected.remove(&full);
+                for (heading, rows) in groups {
+                    if grouped {
+                        theme::section(ui, &heading, Some(rows.len()));
+                    }
+                    for row in rows {
+                        let e = &row.entry;
+                        let full = row.full.clone();
+                        let kind = crate::fsutil::Kind::of(&e.name, e.is_dir);
+                        let row_h = if row.location.is_some() { 40.0 } else { 30.0 };
+                        theme::row(ui, row_h, |ui| {
+                            if selectable {
+                                let mut on = self.selected.contains(&full);
+                                if ui.checkbox(&mut on, "").changed() {
+                                    if on {
+                                        self.selected.insert(full.clone());
+                                    } else {
+                                        self.selected.remove(&full);
+                                    }
                                 }
                             }
-                        }
-                        let (glyph, color) = if at_root {
-                            (ic::HARD_DRIVES, ACCENT)
-                        } else if e.is_dir {
-                            (ic::FOLDER_SIMPLE, ACCENT)
-                        } else {
-                            (ic::FILE, TEXT_FAINT)
-                        };
-                        ui.label(theme::icon(glyph).color(color));
-                        let meta_w = if show_meta {
-                            SIZE_W + DATE_W + 20.0
-                        } else {
-                            0.0
-                        };
-                        let name_w = (ui.available_width() - meta_w).max(40.0);
-                        ui.allocate_ui(egui::vec2(name_w, 28.0), |ui| {
-                            ui.set_min_width(name_w);
-                            let text = RichText::new(&e.name).color(TEXT);
-                            if e.is_dir {
-                                let r = ui
-                                    .add(Label::new(text).truncate().sense(Sense::click()))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if r.clicked() {
-                                    go = Some(full.clone());
-                                }
+                            let (glyph, color) = if at_root {
+                                (ic::HARD_DRIVES, ACCENT)
                             } else {
-                                ui.add(Label::new(text).truncate());
+                                (kind_icon(kind), if e.is_dir { ACCENT } else { TEXT_FAINT })
+                            };
+                            ui.label(theme::icon(glyph).color(color));
+                            let meta_w = if show_meta {
+                                KIND_W + SIZE_W + DATE_W + 30.0
+                            } else {
+                                0.0
+                            };
+                            let name_w = (ui.available_width() - meta_w).max(40.0);
+                            ui.allocate_ui(egui::vec2(name_w, row_h), |ui| {
+                                ui.set_min_width(name_w);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    // Vertically center one or two lines
+                                    // to match the other columns.
+                                    let text_h = if row.location.is_some() { 34.0 } else { 18.0 };
+                                    ui.add_space(((row_h - text_h) / 2.0).max(0.0));
+                                    let text = RichText::new(&e.name).color(if e.hidden {
+                                        TEXT_DIM
+                                    } else {
+                                        TEXT
+                                    });
+                                    if e.is_dir {
+                                        let r = ui
+                                            .add(Label::new(text).truncate().sense(Sense::click()))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if r.clicked() {
+                                            go = Some(full.clone());
+                                        }
+                                    } else {
+                                        ui.add(Label::new(text).truncate());
+                                    }
+                                    if let Some(loc) = &row.location {
+                                        let shown = if loc.is_empty() { "." } else { loc.as_str() };
+                                        ui.add(Label::new(faint(shown)).truncate());
+                                    }
+                                });
+                            });
+                            if show_meta {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(10.0);
+                                        ui.add_sized(
+                                            [DATE_W, 16.0],
+                                            Label::new(dim(if at_root {
+                                                String::new()
+                                            } else {
+                                                format_mtime(e.mtime)
+                                            })),
+                                        );
+                                        ui.add_sized(
+                                            [SIZE_W, 16.0],
+                                            Label::new(dim(if e.is_dir {
+                                                "—".to_string()
+                                            } else {
+                                                human_bytes(e.size)
+                                            })),
+                                        );
+                                        ui.add_sized(
+                                            [KIND_W, 16.0],
+                                            Label::new(dim(if at_root {
+                                                "Share"
+                                            } else {
+                                                kind.label()
+                                            })),
+                                        );
+                                    },
+                                );
                             }
                         });
-                        if show_meta {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_sized(
-                                        [DATE_W, 16.0],
-                                        Label::new(dim(if at_root {
-                                            String::new()
-                                        } else {
-                                            format_mtime(e.mtime)
-                                        })),
-                                    );
-                                    ui.add_sized(
-                                        [SIZE_W, 16.0],
-                                        Label::new(dim(if e.is_dir {
-                                            "—".to_string()
-                                        } else {
-                                            human_bytes(e.size)
-                                        })),
-                                    );
-                                },
-                            );
-                        }
-                    });
+                    }
                 }
             });
         if let Some(p) = go {
             self.cd(node, p);
         }
     }
+}
+
+fn kind_icon(kind: crate::fsutil::Kind) -> &'static str {
+    use crate::fsutil::Kind;
+    match kind {
+        Kind::Folder => ic::FOLDER_SIMPLE,
+        Kind::Image => ic::IMAGE,
+        Kind::Video => ic::FILM_STRIP,
+        Kind::Audio => ic::MUSIC_NOTES,
+        Kind::Document => ic::FILE_TEXT,
+        Kind::Archive => ic::FILE_ARCHIVE,
+        Kind::Code => ic::FILE_CODE,
+        Kind::Other => ic::FILE,
+    }
+}
+
+/// Sorts rows, then splits them into headed groups (one unnamed group when
+/// not grouping). Folders stay first except when sorting by kind.
+fn arrange(mut rows: Vec<Row>, opts: &ViewOpts) -> Vec<(String, Vec<Row>)> {
+    use crate::fsutil::Kind;
+    let name_cmp = |a: &Row, b: &Row| {
+        a.entry
+            .name
+            .to_lowercase()
+            .cmp(&b.entry.name.to_lowercase())
+    };
+    rows.sort_by(|a, b| {
+        let primary = match opts.sort {
+            SortKey::Name => name_cmp(a, b),
+            SortKey::Kind => Kind::of(&a.entry.name, a.entry.is_dir)
+                .cmp(&Kind::of(&b.entry.name, b.entry.is_dir))
+                .then_with(|| name_cmp(a, b)),
+            SortKey::Size => a.entry.size.cmp(&b.entry.size).then_with(|| name_cmp(a, b)),
+            SortKey::Modified => a
+                .entry
+                .mtime
+                .cmp(&b.entry.mtime)
+                .then_with(|| name_cmp(a, b)),
+        };
+        let primary = if opts.ascending {
+            primary
+        } else {
+            primary.reverse()
+        };
+        if opts.sort == SortKey::Kind {
+            primary
+        } else {
+            b.entry.is_dir.cmp(&a.entry.is_dir).then(primary)
+        }
+    });
+    if opts.group == GroupBy::None {
+        return vec![(String::new(), rows)];
+    }
+    // (sort key, heading) per row; groups keep the rows' sorted order.
+    let now = chrono::Local::now().timestamp();
+    let key = |r: &Row| -> (u32, String) {
+        let e = &r.entry;
+        match opts.group {
+            GroupBy::None => (0, String::new()),
+            GroupBy::Kind => {
+                let k = Kind::of(&e.name, e.is_dir);
+                (k as u32, k.group_label().to_string())
+            }
+            GroupBy::Modified => {
+                let age = now - e.mtime;
+                let day = 86_400;
+                let today_start = {
+                    use chrono::Timelike;
+                    let t = chrono::Local::now();
+                    now - t.num_seconds_from_midnight() as i64
+                };
+                let (rank, label) = if e.mtime <= 0 {
+                    (6, "Unknown")
+                } else if e.mtime >= today_start {
+                    (0, "Today")
+                } else if e.mtime >= today_start - day {
+                    (1, "Yesterday")
+                } else if age < 7 * day {
+                    (2, "Previous 7 Days")
+                } else if age < 30 * day {
+                    (3, "Previous 30 Days")
+                } else if age < 365 * day {
+                    (4, "This Year")
+                } else {
+                    (5, "Older")
+                };
+                (rank, label.to_string())
+            }
+            GroupBy::Size => {
+                const MB: u64 = 1 << 20;
+                let (rank, label) = if e.is_dir {
+                    (0, "Folders")
+                } else if e.size == 0 {
+                    (1, "Empty")
+                } else if e.size < MB {
+                    (2, "Under 1 MB")
+                } else if e.size < 100 * MB {
+                    (3, "1–100 MB")
+                } else if e.size < 1024 * MB {
+                    (4, "100 MB – 1 GB")
+                } else {
+                    (5, "Over 1 GB")
+                };
+                (rank, label.to_string())
+            }
+            GroupBy::Name => {
+                let c = e.name.chars().next().unwrap_or('#');
+                if c.is_alphabetic() {
+                    let up: String = c.to_uppercase().collect();
+                    (up.chars().next().unwrap_or('#') as u32 + 2, up)
+                } else if c.is_ascii_digit() {
+                    (0, "0–9".to_string())
+                } else {
+                    (1, "#".to_string())
+                }
+            }
+        }
+    };
+    let mut groups: Vec<((u32, String), Vec<Row>)> = Vec::new();
+    for r in rows {
+        let k = key(&r);
+        match groups.iter_mut().find(|(gk, _)| *gk == k) {
+            Some((_, v)) => v.push(r),
+            None => groups.push((k, vec![r])),
+        }
+    }
+    groups.sort_by(|a, b| {
+        let o = a.0.0.cmp(&b.0.0);
+        // Date groups read newest-first; size groups smallest-first. Either
+        // flips when sorting by that same column in the other direction.
+        let flip =
+            (opts.group == GroupBy::Modified && opts.sort == SortKey::Modified && opts.ascending)
+                || (opts.group == GroupBy::Size && opts.sort == SortKey::Size && !opts.ascending);
+        if flip { o.reverse() } else { o }
+    });
+    groups.into_iter().map(|((_, h), v)| (h, v)).collect()
 }
 
 // ───────────────────────────── send dialog ─────────────────────────────
@@ -456,6 +896,7 @@ struct App {
     send: Option<SendDialog>,
     browse: Option<RemoteBrowser>,
     browse_delete: bool,
+    browse_view: ViewOpts,
     addr_input: String,
     edit_addr: Option<(String, String)>,
     pairing: Vec<(String, Slot<anyhow::Result<String>>)>,
@@ -466,6 +907,8 @@ struct App {
     seen_prompts: HashSet<u64>,
     chat_peer: Option<String>,
     composer: String,
+    /// macOS notification permission request, driven from `logic`.
+    notify_permission: Option<std::pin::Pin<Box<dyn Future<Output = bool> + Send>>>,
     thumbs: HashMap<String, Thumb>,
     #[cfg(debug_assertions)]
     snapshot: Option<dev::Snapshot>,
@@ -551,6 +994,7 @@ impl App {
             send: None,
             browse: None,
             browse_delete: false,
+            browse_view: ViewOpts::default(),
             addr_input: String::new(),
             edit_addr: None,
             pairing: Vec::new(),
@@ -560,6 +1004,7 @@ impl App {
             seen_prompts: Default::default(),
             chat_peer: None,
             composer: String::new(),
+            notify_permission: None,
             thumbs: HashMap::new(),
             #[cfg(debug_assertions)]
             snapshot: dev::Snapshot::from_env(),
@@ -588,6 +1033,43 @@ impl App {
             ok,
             chat: None,
         });
+    }
+
+    /// Whether the window is visible and focused: then in-app pop-ups are
+    /// enough; otherwise notifications go through the OS.
+    fn in_front(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().focused.unwrap_or(false))
+    }
+
+    /// Tells the user about something: an in-app pop-up when the window is
+    /// in front, else a native notification (or a Dock/taskbar bounce if
+    /// those aren't available).
+    fn alert(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        body: &str,
+        action: crate::notify::Action,
+        thread: Option<&str>,
+    ) {
+        if Self::in_front(ctx) {
+            let chat = match &action {
+                crate::notify::Action::Chat(p) => Some(p.clone()),
+                _ => None,
+            };
+            self.toasts.push(Toast {
+                at: Instant::now(),
+                text: format!("{title}: {body}"),
+                ok: true,
+                chat,
+            });
+        } else if crate::notify::available() {
+            crate::notify::send(&self.node, title, body, action, thread);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
     }
 
     fn open_chat(&mut self, peer: &str) {
@@ -646,14 +1128,8 @@ impl App {
                     self.open_send(paths, None);
                 }
                 UiEvent::Chat(peer) => {
-                    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
                     let viewing = self.tab == Tab::Chat && self.chat_peer.as_deref() == Some(&peer);
-                    if !(focused && viewing) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                            egui::UserAttentionType::Informational,
-                        ));
-                    }
-                    if focused && !viewing {
+                    if !(Self::in_front(ctx) && viewing) {
                         let name = self.node.device_name(&peer).unwrap_or_default();
                         let preview = self
                             .node
@@ -663,12 +1139,22 @@ impl App {
                             .last(&peer)
                             .map(|m| m.preview())
                             .unwrap_or_default();
-                        self.toasts.push(Toast {
-                            at: Instant::now(),
-                            text: format!("{name}: {preview}"),
-                            ok: true,
-                            chat: Some(peer.clone()),
-                        });
+                        let action = crate::notify::Action::Chat(peer.clone());
+                        self.alert(ctx, &name, &preview, action, Some(&peer));
+                    }
+                }
+                UiEvent::OpenChat(peer) => {
+                    Self::show_and_focus(ctx);
+                    self.open_chat(&peer);
+                }
+                UiEvent::OpenTransfers => {
+                    Self::show_and_focus(ctx);
+                    self.tab = Tab::Transfers;
+                }
+                UiEvent::TransferFinished { title, body } => {
+                    // In front, the Transfers tab (and its badge) says it all.
+                    if !Self::in_front(ctx) {
+                        self.alert(ctx, &title, &body, crate::notify::Action::Transfers, None);
                     }
                 }
             }
@@ -699,22 +1185,56 @@ impl App {
             }
         }
 
-        // A new prompt (pair request, incoming offer) pops the window.
-        let ids: Vec<u64> = self
+        // A new prompt (pair request, incoming offer) needs an answer within
+        // a couple of minutes: notify, or pop the window if the OS can't.
+        let prompts: Vec<(u64, PromptKind)> = self
             .node
             .prompts
             .lock()
             .unwrap()
             .iter()
-            .map(|p| p.id)
+            .map(|p| (p.id, p.kind.clone()))
             .collect();
-        for id in &ids {
-            if self.seen_prompts.insert(*id) {
-                Self::show_and_focus(ctx);
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
+        let ids: Vec<u64> = prompts.iter().map(|(id, _)| *id).collect();
+        for (id, kind) in prompts {
+            if !self.seen_prompts.insert(id) {
+                continue;
             }
+            let (title, body) = match &kind {
+                PromptKind::IncomingPair {
+                    peer_name, code, ..
+                } => (
+                    format!("{peer_name} wants to pair"),
+                    format!("Verification code {code}"),
+                ),
+                PromptKind::IncomingOffer {
+                    peer_name,
+                    items,
+                    total_bytes,
+                    code,
+                    ..
+                } => (
+                    format!("{peer_name} wants to send you files"),
+                    format!(
+                        "{} · {} · code {code}",
+                        plural(items.len() as u64, "item"),
+                        human_bytes(*total_bytes)
+                    ),
+                ),
+                // Raised by this device's own action: the window is up.
+                PromptKind::OutgoingPair { .. } => continue,
+            };
+            if Self::in_front(ctx) {
+                continue; // the dialog itself is showing
+            }
+            if crate::notify::available() {
+                crate::notify::send(&self.node, &title, &body, crate::notify::Action::Show, None);
+            } else {
+                Self::show_and_focus(ctx);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
         }
         self.seen_prompts.retain(|id| ids.contains(id));
 
@@ -996,6 +1516,18 @@ impl App {
                     String::new()
                 };
                 self.browse = Some(RemoteBrowser::new(&node, id, path));
+                // Dev-only (UI snapshots): preset grouping and a search.
+                if cfg!(debug_assertions) {
+                    if std::env::var("FILESYNC_BROWSE_GROUP").as_deref() == Ok("kind") {
+                        self.browse_view.group = GroupBy::Kind;
+                    }
+                    if let (Ok(q), Some(b)) =
+                        (std::env::var("FILESYNC_BROWSE_QUERY"), self.browse.as_mut())
+                    {
+                        b.filter = q;
+                        b.start_search(&node, false);
+                    }
+                }
             }
         }
         let current = self.browse.as_ref().map(|b| b.peer_id.clone());
@@ -1031,9 +1563,11 @@ impl App {
             return;
         };
         b.breadcrumb(ui, &node, current_name.as_deref().unwrap_or("Device"));
+        b.toolbar(ui, &node, &mut self.browse_view);
+        ui.add_space(2.0);
 
         let selected: Vec<String> = b.selected.iter().cloned().collect();
-        let selected_bytes = b.selected_bytes();
+        let selected_bytes = b.selected_bytes(&self.browse_view);
         let peer_id = b.peer_id.clone();
         let mut start: Option<PathBuf> = None;
         egui::Panel::bottom("browse_actions")
@@ -1080,7 +1614,7 @@ impl App {
                     });
                 });
             });
-        b.table(ui, &node, false, true);
+        b.table(ui, &node, &mut self.browse_view, false, true);
         if let Some(dest) = start {
             node.start_pull(peer_id, selected, dest, self.browse_delete);
             if let Some(b) = self.browse.as_mut() {
@@ -1154,6 +1688,31 @@ impl App {
                                     .clicked()
                             {
                                 p.cancelled.store(true, Relaxed);
+                            }
+                            if matches!(state, TransferState::Failed(_)) {
+                                if !t.journal.lock().unwrap().is_empty()
+                                    && ui
+                                        .add(theme::ghost("Discard"))
+                                        .on_hover_text(
+                                            "Delete what this transfer received here: new files \
+                                             and folders, and partial files. Files that already \
+                                             existed are kept.",
+                                        )
+                                        .clicked()
+                                {
+                                    self.node.discard_transfer(&t);
+                                }
+                                if t.resume.is_some()
+                                    && ui
+                                        .button("Resume")
+                                        .on_hover_text(
+                                            "Continue: finished files are skipped and partial \
+                                             ones pick up where they stopped",
+                                        )
+                                        .clicked()
+                                {
+                                    self.node.resume_transfer(&t);
+                                }
                             }
                             let (text, color) = match &state {
                                 TransferState::Waiting(_) => ("Waiting".to_string(), TEXT_DIM),
@@ -1643,7 +2202,7 @@ impl App {
                             .show(ui, |ui| {
                                 b.breadcrumb(ui, &node, &name);
                                 ui.allocate_ui(egui::vec2(ui.available_width(), 170.0), |ui| {
-                                    b.table(ui, &node, true, false);
+                                    b.table(ui, &node, &mut ViewOpts::default(), true, false);
                                 });
                                 ui.horizontal(|ui| {
                                     ui.with_layout(
@@ -2495,6 +3054,11 @@ fn modal_buttons(ui: &mut Ui, no: &str, yes: &str, answer: &mut Option<Answer>, 
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(f) = self.notify_permission.as_mut()
+            && crate::notify::poll_permission(f)
+        {
+            self.notify_permission = None;
+        }
         #[cfg(debug_assertions)]
         if self.debug_close_at.is_some_and(|t| Instant::now() >= t) {
             self.debug_close_at = None;
@@ -2595,6 +3159,58 @@ mod tests {
             });
         h.run_steps(2);
         h
+    }
+
+    fn row(name: &str, is_dir: bool, size: u64, mtime: i64) -> Row {
+        Row {
+            full: name.into(),
+            entry: DirEntry {
+                name: name.into(),
+                is_dir,
+                size,
+                mtime,
+                hidden: false,
+            },
+            location: None,
+        }
+    }
+
+    fn names(groups: &[(String, Vec<Row>)]) -> Vec<(String, Vec<String>)> {
+        groups
+            .iter()
+            .map(|(h, rs)| (h.clone(), rs.iter().map(|r| r.entry.name.clone()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn sorting_and_grouping() {
+        let rows = vec![
+            row("b.png", false, 300, 30),
+            row("Zeta", true, 0, 10),
+            row("a.pdf", false, 100, 20),
+            row("c.mp4", false, 200, 40),
+        ];
+        let mut o = ViewOpts::default();
+        // Name: folders first, then case-insensitive names.
+        assert_eq!(
+            names(&arrange(rows.clone(), &o))[0].1,
+            ["Zeta", "a.pdf", "b.png", "c.mp4"]
+        );
+        // Size descending: folders still first.
+        o.sort = SortKey::Size;
+        o.ascending = false;
+        assert_eq!(
+            names(&arrange(rows.clone(), &o))[0].1,
+            ["Zeta", "b.png", "c.mp4", "a.pdf"]
+        );
+        // Group by kind: headed groups in kind order.
+        o = ViewOpts {
+            group: GroupBy::Kind,
+            ..ViewOpts::default()
+        };
+        let g = names(&arrange(rows, &o));
+        let heads: Vec<_> = g.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(heads, ["Folders", "Images", "Videos", "Documents"]);
     }
 
     /// Clicking a sidebar item's *text* must switch tabs (labels used to be

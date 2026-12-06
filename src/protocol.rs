@@ -40,6 +40,13 @@ pub enum Request {
         name: String,
         size: u64,
     },
+    /// Find entries whose name contains `query` (case-insensitive) below
+    /// the remote path `path` (`""`: all shares). Paired devices only.
+    Search {
+        path: String,
+        query: String,
+        include_hidden: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +66,16 @@ pub struct DirEntry {
     pub is_dir: bool,
     pub size: u64,
     pub mtime: i64,
+    /// Hidden on the device it lives on (dotfile, or the platform's
+    /// hidden flag), which only that device can tell.
+    pub hidden: bool,
+}
+
+/// A recursive search match: its full remote path, and the entry itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchHit {
+    pub path: String,
+    pub entry: DirEntry,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +177,11 @@ pub enum Msg {
     Summary(Summary),
     /// Either side: the user cancelled; the connection closes next.
     Cancelled,
+    SearchResults {
+        hits: Vec<SearchHit>,
+        /// More matched than were returned (result cap or time limit).
+        truncated: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
