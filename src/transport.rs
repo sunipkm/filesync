@@ -265,8 +265,10 @@ impl Transports {
                 .unwrap()
                 .insert(addr, Instant::now());
         }
+        // Keep the TCP error as the source (callers classify it); the QUIC
+        // outcome is context, for the debug log.
         self.connect_tcp(addr).await.map_err(|e| match quic_err {
-            Some(q) => e.context(format!("QUIC also failed: {q}")),
+            Some(q) => e.context(format!("QUIC: {q}; TCP")),
             None => e,
         })
     }

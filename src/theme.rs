@@ -88,6 +88,10 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.interact_size.y = 28.0;
         style.spacing.icon_spacing = 6.0;
         style.spacing.menu_margin = egui::Margin::same(6);
+        // Labels are UI text, not documents: selectable labels swallow
+        // clicks meant for the row/button underneath (sidebar, lists).
+        // Message text opts back in explicitly.
+        style.interaction.selectable_labels = false;
         style.text_styles = [
             (TextStyle::Heading, semibold(18.0)),
             (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
@@ -203,6 +207,7 @@ pub fn row_ex<R>(
 ) -> (R, egui::Response) {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if selected {
         ui.painter().rect_filled(
             rect,

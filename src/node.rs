@@ -768,10 +768,8 @@ impl Node {
         out.sort_by_key(|a| a.is_ipv6());
         out.dedup();
         if out.is_empty() {
-            bail!(
-                "{} isn't reachable: not seen on the local network and no address known",
-                self.target_label(target)
-            );
+            // Not seen on the network and no address on record.
+            bail!("{} is offline", self.target_label(target));
         }
         Ok(out)
     }
@@ -779,9 +777,13 @@ impl Node {
     /// Connects and authenticates, QUIC first with TCP fallback (see
     /// `transport.rs`). For a `Target::Device` the peer must present
     /// exactly that certificate fingerprint.
+    ///
+    /// Failures are reported as one plain sentence ("bravo is offline");
+    /// the per-address, per-transport details go to the debug log.
     pub async fn connect(&self, target: &Target) -> Result<Stream> {
         let pref = self.config.lock().unwrap().transport;
-        let mut last_err = anyhow!("no addresses");
+        let label = self.target_label(target);
+        let mut failure = ConnectFailure::Other;
         for addr in self.candidates(target).await? {
             match self.transports.connect(addr, pref).await {
                 Ok(stream) => {
@@ -799,10 +801,17 @@ impl Node {
                     self.remember_addr(&stream.peer_id, addr);
                     return Ok(stream);
                 }
-                Err(e) => last_err = e.context(format!("connecting to {addr}")),
+                Err(e) => {
+                    log::debug!("connecting to {label} at {addr}: {e:#}");
+                    failure = failure.max(ConnectFailure::of(&e));
+                }
             }
         }
-        Err(last_err)
+        Err(match failure {
+            ConnectFailure::Refused => anyhow!("{label} is offline"),
+            ConnectFailure::Timeout => anyhow!("{label} is unreachable"),
+            ConnectFailure::Other => anyhow!("Couldn't connect to {label}"),
+        })
     }
 
     fn remember_addr(&self, id: &str, addr: SocketAddr) {
@@ -1163,6 +1172,37 @@ impl Node {
             }
         }
         found
+    }
+}
+
+/// The most telling reason a connection attempt failed, across all of a
+/// device's addresses. Ordered: a refusal anywhere means the machine is up
+/// but FileSync isn't listening, the clearest thing to tell the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ConnectFailure {
+    Other,
+    Timeout,
+    Refused,
+}
+
+impl ConnectFailure {
+    fn of(e: &anyhow::Error) -> ConnectFailure {
+        use std::io::ErrorKind::*;
+        let mut timeout = false;
+        for cause in e.chain() {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    ConnectionRefused => return ConnectFailure::Refused,
+                    TimedOut | HostUnreachable | NetworkUnreachable => timeout = true,
+                    _ => {}
+                }
+            }
+        }
+        if timeout || format!("{e:#}").contains("timed out") {
+            ConnectFailure::Timeout
+        } else {
+            ConnectFailure::Other
+        }
     }
 }
 
@@ -1653,4 +1693,29 @@ async fn receive_blob(
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_failures_are_classified() {
+        let refused =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("QUIC: QUIC handshake timed out; TCP");
+        assert_eq!(ConnectFailure::of(&refused), ConnectFailure::Refused);
+        let timeout =
+            anyhow!("TCP connect timed out").context("QUIC: QUIC handshake timed out; TCP");
+        assert_eq!(ConnectFailure::of(&timeout), ConnectFailure::Timeout);
+        assert_eq!(
+            ConnectFailure::of(&anyhow!("tls alert")),
+            ConnectFailure::Other
+        );
+        // One refusal among several addresses wins: the machine is up.
+        assert_eq!(
+            ConnectFailure::Timeout.max(ConnectFailure::Refused),
+            ConnectFailure::Refused
+        );
+    }
 }

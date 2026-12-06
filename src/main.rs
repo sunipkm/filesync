@@ -11,6 +11,8 @@ mod icon_render;
 mod identity;
 mod integration;
 mod ipc;
+#[cfg(target_os = "macos")]
+mod macos;
 mod node;
 mod power;
 mod protocol;

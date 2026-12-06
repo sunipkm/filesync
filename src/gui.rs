@@ -33,7 +33,6 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
         .with_title("FileSync")
         .with_inner_size([960.0, 640.0])
         .with_min_inner_size([720.0, 460.0])
-        .with_decorations(false)
         .with_drag_and_drop(true)
         .with_icon(icon::app_icon());
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -52,6 +51,7 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
     {
         viewport = viewport.with_inner_size([w, h]);
     }
+    let viewport = window_chrome::configure(viewport);
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -63,6 +63,12 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
             theme::install(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             node.set_notifier(move |_| ctx.request_repaint());
+            // Clicking the Dock icon brings the hidden window back.
+            #[cfg(target_os = "macos")]
+            {
+                let n = node.clone();
+                crate::macos::on_dock_reopen(move || n.push_ui_event(UiEvent::Show));
+            }
             let tray = tray::build();
             Ok(Box::new(App::new(node, tray)))
         }),
@@ -153,7 +159,10 @@ impl RemoteBrowser {
     fn load(&mut self, node: &Arc<Node>) {
         let (n, id, p) = (node.clone(), self.peer_id.clone(), self.path.clone());
         self.pending = Some(spawn_into(node, async move {
-            n.list(&id, &p).await.map_err(|e| format!("{e:#}"))
+            n.list(&id, &p).await.map_err(|e| {
+                let name = n.device_name(&id).unwrap_or_default();
+                crate::node::describe_failure(&e, &name)
+            })
         }));
         self.selected.clear();
     }
@@ -435,6 +444,8 @@ struct Toast {
     at: Instant,
     text: String,
     ok: bool,
+    /// Clicking opens the chat with this device.
+    chat: Option<String>,
 }
 
 struct App {
@@ -458,6 +469,10 @@ struct App {
     thumbs: HashMap<String, Thumb>,
     #[cfg(debug_assertions)]
     snapshot: Option<dev::Snapshot>,
+    /// Dev-only: FILESYNC_DEBUG_CLOSE_AFTER=secs requests a window close
+    /// (the user-facing close path: hide to tray) once, for testing.
+    #[cfg(debug_assertions)]
+    debug_close_at: Option<Instant>,
 }
 
 /// Inline image preview state, keyed by message ID.
@@ -548,6 +563,11 @@ impl App {
             thumbs: HashMap::new(),
             #[cfg(debug_assertions)]
             snapshot: dev::Snapshot::from_env(),
+            #[cfg(debug_assertions)]
+            debug_close_at: std::env::var("FILESYNC_DEBUG_CLOSE_AFTER")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .map(|s| Instant::now() + Duration::from_secs_f32(s)),
         };
         if cfg!(debug_assertions) {
             app.tab = match std::env::var("FILESYNC_TAB").as_deref() {
@@ -566,10 +586,17 @@ impl App {
             at: Instant::now(),
             text: text.into(),
             ok,
+            chat: None,
         });
     }
 
+    fn open_chat(&mut self, peer: &str) {
+        self.chat_peer = Some(peer.to_string());
+        self.tab = Tab::Chat;
+    }
+
     fn show_and_focus(ctx: &egui::Context) {
+        log::debug!("showing window");
         // Visible(true) undoes the hide; Minimized(false) undoes the
         // Wayland fallback (where Visible is a no-op).
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -636,7 +663,12 @@ impl App {
                             .last(&peer)
                             .map(|m| m.preview())
                             .unwrap_or_default();
-                        self.toast(format!("{name}: {preview}"), true);
+                        self.toasts.push(Toast {
+                            at: Instant::now(),
+                            text: format!("{name}: {preview}"),
+                            ok: true,
+                            chat: Some(peer.clone()),
+                        });
                     }
                 }
             }
@@ -696,7 +728,13 @@ impl App {
             self.pairing.remove(i);
             match r {
                 Ok(name) => self.toast(format!("Paired with {name}"), true),
-                Err(e) => self.toast(format!("Pairing with {label} failed: {e:#}"), false),
+                Err(e) => self.toast(
+                    format!(
+                        "Pairing with {label} failed: {}",
+                        crate::node::describe_failure(&e, &label)
+                    ),
+                    false,
+                ),
             }
         }
 
@@ -1812,17 +1850,19 @@ impl App {
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
+        // Chat notifications stay up longer: they're actionable.
         self.toasts
-            .retain(|t| t.at.elapsed() < Duration::from_secs(5));
+            .retain(|t| t.at.elapsed() < Duration::from_secs(if t.chat.is_some() { 8 } else { 5 }));
         if self.toasts.is_empty() {
             return;
         }
+        let mut clicked: Option<usize> = None;
         egui::Area::new(Id::unique("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -20.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-28.0, -32.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                for t in &self.toasts {
-                    egui::Frame::NONE
+                for (i, t) in self.toasts.iter().enumerate() {
+                    let frame = egui::Frame::NONE
                         .fill(theme::RAISED)
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(egui::CornerRadius::same(8))
@@ -1830,13 +1870,39 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_max_width(360.0);
                             ui.horizontal(|ui| {
-                                theme::status_dot(ui, if t.ok { OK } else { DANGER });
-                                ui.label(RichText::new(&t.text).color(TEXT));
+                                if t.chat.is_some() {
+                                    ui.label(theme::icon(ic::CHAT_CIRCLE).color(ACCENT));
+                                } else {
+                                    theme::status_dot(ui, if t.ok { OK } else { DANGER });
+                                }
+                                ui.add(
+                                    Label::new(RichText::new(&t.text).color(TEXT))
+                                        .wrap()
+                                        .selectable(false),
+                                );
                             });
                         });
+                    if t.chat.is_some() {
+                        let r = ui
+                            .interact(
+                                frame.response.rect,
+                                Id::unique(("toast", i)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if r.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
                     ui.add_space(6.0);
                 }
             });
+        if let Some(i) = clicked {
+            let t = self.toasts.remove(i);
+            if let Some(peer) = t.chat {
+                self.open_chat(&peer);
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
@@ -2207,7 +2273,11 @@ impl App {
                                         let _ = opener::open_browser(part);
                                     }
                                 } else {
-                                    ui.add(Label::new(RichText::new(part).color(TEXT)).wrap());
+                                    ui.add(
+                                        Label::new(RichText::new(part).color(TEXT))
+                                            .wrap()
+                                            .selectable(true),
+                                    );
                                 }
                             }
                         });
@@ -2425,6 +2495,12 @@ fn modal_buttons(ui: &mut Ui, no: &str, yes: &str, answer: &mut Option<Answer>, 
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if self.debug_close_at.is_some_and(|t| Instant::now() >= t) {
+            self.debug_close_at = None;
+            log::debug!("debug: requesting window close");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.drain_events(ctx);
     }
 
@@ -2471,7 +2547,7 @@ impl eframe::App for App {
         self.prompt_modal(&ctx);
         self.toasts_ui(&ctx);
         self.drop_zone(&ctx);
-        window_chrome::resize_grip(&ctx, "main");
+        window_chrome::resize_edges(&ctx);
 
         #[cfg(debug_assertions)]
         if let Some(s) = self.snapshot.as_mut()
@@ -2484,5 +2560,95 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         discovery::shutdown(&self.node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    struct Env {
+        _home: tempfile::TempDir,
+        _rt: tokio::runtime::Runtime,
+        node: Arc<Node>,
+    }
+
+    fn env() -> Env {
+        let home = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = Node::new(home.path().to_path_buf(), rt.handle().clone()).unwrap();
+        Env {
+            _home: home,
+            _rt: rt,
+            node,
+        }
+    }
+
+    fn harness(node: Arc<Node>) -> Harness<'static, App> {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .build_eframe(move |cc| {
+                theme::install(&cc.egui_ctx);
+                App::new(node, None)
+            });
+        h.run_steps(2);
+        h
+    }
+
+    /// Clicking a sidebar item's *text* must switch tabs (labels used to be
+    /// selectable, which swallowed the click).
+    #[test]
+    fn sidebar_text_click_switches_tab() {
+        let e = env();
+        let mut h = harness(e.node.clone());
+        assert!(h.state().tab == Tab::Devices);
+        h.get_by_label("Chat").click();
+        h.run_steps(2);
+        assert!(
+            h.state().tab == Tab::Chat,
+            "clicking 'Chat' should open Chat"
+        );
+        h.get_by_label("Transfers").click();
+        h.run_steps(2);
+        assert!(h.state().tab == Tab::Transfers);
+        h.get_by_label("Settings").click();
+        h.run_steps(2);
+        assert!(h.state().tab == Tab::Settings);
+    }
+
+    /// A chat notification is clickable and opens that conversation.
+    #[test]
+    fn chat_notification_click_opens_conversation() {
+        let e = env();
+        let peer = "ab".repeat(32);
+        e.node
+            .config
+            .lock()
+            .unwrap()
+            .peers
+            .push(crate::config::Peer {
+                id: peer.clone(),
+                name: "bravo".into(),
+                manual_addr: None,
+                last_addrs: vec![],
+            });
+        let mut h = harness(e.node.clone());
+        h.state_mut().toasts.push(Toast {
+            at: Instant::now(),
+            text: "bravo: lunch?".into(),
+            ok: true,
+            chat: Some(peer.clone()),
+        });
+        h.run_steps(2);
+        h.get_by_label("bravo: lunch?").click();
+        h.run_steps(2);
+        assert!(h.state().tab == Tab::Chat);
+        assert_eq!(h.state().chat_peer.as_deref(), Some(peer.as_str()));
+        assert!(
+            h.state().toasts.is_empty(),
+            "clicked notification is dismissed"
+        );
     }
 }
