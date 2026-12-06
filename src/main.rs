@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat;
 mod config;
 mod discovery;
 mod fsutil;
@@ -96,6 +97,20 @@ enum Cmd {
         to: Option<PathBuf>,
         #[arg(long)]
         delete: bool,
+    },
+    /// Send a chat message and/or attachments to a paired device.
+    Msg {
+        device: String,
+        text: Option<String>,
+        /// Attach a file (repeatable).
+        #[arg(long)]
+        file: Vec<PathBuf>,
+    },
+    /// Show recent chat history with a paired device.
+    History {
+        device: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Show pending pair requests and incoming offers (daemon mode).
     Prompts,
@@ -395,17 +410,21 @@ async fn one_shot(node: Arc<Node>, cmd: Cmd) -> Result<()> {
             | Cmd::Ls { .. }
             | Cmd::Push { .. }
             | Cmd::Pull { .. }
+            | Cmd::Msg { .. }
     );
     if needs_discovery && let Err(e) = discovery::start(&node, None) {
         log::warn!("mDNS unavailable: {e:#}");
     }
+    let is_msg = matches!(cmd, Cmd::Msg { .. });
     let changes_config = matches!(
         cmd,
-        Cmd::Pair { .. } | Cmd::Unpair { .. } | Cmd::Share { .. }
+        Cmd::Pair { .. } | Cmd::Unpair { .. } | Cmd::Share { .. } | Cmd::Msg { .. }
     );
     let result = one_shot_inner(&node, cmd).await;
     discovery::shutdown(&node);
-    if changes_config && result.is_ok() {
+    // `msg` writes chat history even when delivery fails, and a running
+    // instance must learn about undelivered messages to retry them.
+    if changes_config && (result.is_ok() || is_msg) {
         // Let a running GUI/daemon sharing this home pick up the change.
         let _ = ipc::request(&node.home, &ipc::IpcRequest::Reload);
     }
@@ -508,6 +527,83 @@ async fn one_shot_inner(node: &Arc<Node>, cmd: Cmd) -> Result<()> {
             let dest = std::path::absolute(to.unwrap_or_else(|| PathBuf::from(".")))?;
             let transfer = node.start_pull(id, paths, dest, delete);
             report(&transfer).await?;
+        }
+        Cmd::Msg { device, text, file } => {
+            let id = paired_id(node, &device)?;
+            wait_for(node, &id, 1.0).await;
+            if text.is_none() && file.is_empty() {
+                bail!("nothing to send: give a message and/or --file");
+            }
+            if let Some(text) = text {
+                node.chat_send_text(&id, text);
+            }
+            let files = file
+                .into_iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if node.chat_send_files(&id, files) > 0 {
+                eprintln!("Skipped folders/missing files (attachments must be files).");
+            }
+            // Wait for every queued message to be delivered or fail.
+            loop {
+                let pending = node
+                    .chat
+                    .lock()
+                    .unwrap()
+                    .messages(&id)
+                    .iter()
+                    .filter(|m| m.status == chat::Status::Sending)
+                    .count();
+                if pending == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut failed = 0;
+            for m in node
+                .chat
+                .lock()
+                .unwrap()
+                .messages(&id)
+                .iter()
+                .rev()
+                .take(16)
+            {
+                if let chat::Status::Failed(e) = &m.status {
+                    eprintln!("Not delivered: {} ({e})", m.preview());
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} message(s) not delivered");
+            }
+            println!("Delivered.");
+        }
+        Cmd::History { device, limit } => {
+            let id = paired_id(node, &device)?;
+            let name = node.device_name(&id).unwrap_or_default();
+            let msgs = node.chat.lock().unwrap().messages(&id).clone();
+            for m in msgs.iter().rev().take(limit).rev() {
+                let when = chrono::DateTime::from_timestamp_millis(m.ts)
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let who = if m.outgoing { "You" } else { name.as_str() };
+                let status = match &m.status {
+                    chat::Status::Failed(e) => format!("  [not delivered: {e}]"),
+                    _ => String::new(),
+                };
+                let path = m
+                    .path
+                    .as_ref()
+                    .filter(|_| !m.outgoing)
+                    .map(|p| format!("  ({})", p.display()))
+                    .unwrap_or_default();
+                println!("{when}  {who}: {}{path}{status}", m.preview());
+            }
         }
         Cmd::Share { cmd } => {
             {

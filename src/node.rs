@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::chat;
 use crate::config::{Config, DEFAULT_PORT, Peer};
 use crate::fsutil;
 use crate::identity::{self, Identity};
@@ -133,6 +134,8 @@ impl Transfer {
 pub enum UiEvent {
     Show,
     Send(Vec<PathBuf>),
+    /// A chat message arrived from this device.
+    Chat(String),
 }
 
 type Hook<T> = Mutex<Option<Arc<dyn Fn(T) + Send + Sync>>>;
@@ -153,6 +156,11 @@ pub struct Node {
     prompt_hook: Hook<Arc<Prompt>>,
     transports: Transports,
     next_id: AtomicU64,
+    pub chat: Mutex<chat::Store>,
+    /// Live progress of attachment transfers, by message ID.
+    pub chat_progress: Mutex<std::collections::HashMap<String, Arc<Progress>>>,
+    /// When failed chat messages to a device were last retried.
+    chat_retry: Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl Node {
@@ -161,6 +169,9 @@ impl Node {
         let config = Config::load(&home)?;
         Ok(Arc::new(Node {
             transports: Transports::new(identity.server_config()?, identity.client_config()?)?,
+            chat: Mutex::new(chat::Store::new(&home)),
+            chat_progress: Default::default(),
+            chat_retry: Default::default(),
             home,
             identity,
             config: Mutex::new(config),
@@ -222,6 +233,13 @@ impl Node {
     pub fn reload_config(&self) -> Result<()> {
         let cfg = Config::load(&self.home)?;
         *self.config.lock().unwrap() = cfg;
+        // Chat history may have been written by another process too.
+        {
+            let mut chat = self.chat.lock().unwrap();
+            let unread = std::mem::take(&mut chat.unread);
+            *chat = chat::Store::new(&self.home);
+            chat.unread = unread;
+        }
         self.notify();
         Ok(())
     }
@@ -357,6 +375,27 @@ impl Node {
             }
         });
 
+        // Undelivered chat messages are retried when a device shows up on
+        // mDNS, but a device that crashed or slept never withdrew its
+        // announcement, so "showing up" isn't guaranteed: sweep regularly.
+        let node = self.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let peers: Vec<String> = node
+                    .config
+                    .lock()
+                    .unwrap()
+                    .peers
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                for peer in peers {
+                    node.chat_retry_failed(&peer);
+                }
+            }
+        });
+
         // QUIC on the same port number, over UDP.
         match self.transports.bind_server(port) {
             Ok(endpoint) => {
@@ -439,6 +478,25 @@ impl Node {
                 Some(s) => s,
                 None => return Ok(()),
             },
+            Request::ChatText { id, ts, text } => {
+                if !paired {
+                    reject(&mut stream, "not paired").await?;
+                } else {
+                    self.receive_chat(&peer_id, id, ts, chat::Body::Text(text), None);
+                    write_msg(&mut stream, &Msg::Accepted).await?;
+                }
+                stream
+            }
+            Request::ChatFile { id, ts, name, size } => {
+                if !paired {
+                    reject(&mut stream, "not paired").await?;
+                    stream
+                } else {
+                    return self
+                        .serve_chat_file(stream, peer_id, id, ts, name, size)
+                        .await;
+                }
+            }
         };
         stream.finish().await;
         Ok(())
@@ -1216,4 +1274,383 @@ pub async fn resolve_addr(s: &str) -> Result<Vec<SocketAddr>> {
         bail!("{host} has no addresses");
     }
     Ok(addrs)
+}
+
+// ───────────────────────────── chat ─────────────────────────────
+
+impl Node {
+    fn receive_chat(
+        &self,
+        peer: &str,
+        id: String,
+        ts: i64,
+        body: chat::Body,
+        path: Option<PathBuf>,
+    ) {
+        {
+            let mut store = self.chat.lock().unwrap();
+            if store.contains(peer, &id) {
+                return; // a retry of something we already have
+            }
+            let msg = chat::Message {
+                id,
+                ts,
+                outgoing: false,
+                body,
+                status: chat::Status::Received,
+                path,
+            };
+            log::info!(
+                "message from {}: {}",
+                self.device_name(peer).unwrap_or_default(),
+                msg.preview()
+            );
+            if let Err(e) = store.add(peer, msg) {
+                log::warn!("chat: {e:#}");
+            }
+            *store.unread.entry(peer.to_string()).or_default() += 1;
+        }
+        self.push_ui_event(UiEvent::Chat(peer.to_string()));
+    }
+
+    async fn serve_chat_file(
+        self: Arc<Self>,
+        mut stream: Stream,
+        peer_id: String,
+        id: String,
+        ts: i64,
+        name: String,
+        size: u64,
+    ) -> Result<()> {
+        if self.chat.lock().unwrap().contains(&peer_id, &id) {
+            write_msg(&mut stream, &Msg::Done).await?;
+            stream.finish().await;
+            return Ok(());
+        }
+        // Only ever a bare file name, inside this device's media folder.
+        let safe = std::path::Path::new(&name.replace('\\', "/"))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && n != "." && n != "..")
+            .unwrap_or_else(|| "attachment".into());
+        let dir = self.chat.lock().unwrap().media_dir(&peer_id);
+        std::fs::create_dir_all(&dir)?;
+        let target = dir.join(fsutil::unique_child(&dir, &safe));
+        write_msg(&mut stream, &Msg::Accepted).await?;
+
+        let peer = self.device_name(&peer_id).unwrap_or_default();
+        let t = self.new_transfer(Direction::Incoming, &peer, safe.clone());
+        *t.transport.lock().unwrap() = Some(stream.kind());
+        t.set(TransferState::Running);
+        let prog = t.progress.clone();
+        let res = cancellable(&prog, async {
+            receive_blob(&mut stream, &target, size, &prog).await?;
+            write_msg(&mut stream, &Msg::Accepted).await
+        })
+        .await;
+        if res.is_err() && prog.is_cancelled() {
+            let _ = write_msg(&mut stream, &Msg::Cancelled).await;
+        }
+        stream.finish().await;
+        match res {
+            Ok(()) => {
+                self.finish(&t, Ok(single_file_summary(size)));
+                let kind = chat::FileKind::of(&safe);
+                self.receive_chat(
+                    &peer_id,
+                    id,
+                    ts,
+                    chat::Body::File {
+                        name: safe,
+                        size,
+                        kind,
+                    },
+                    Some(target),
+                );
+            }
+            Err(e) => self.finish(&t, Err(e)),
+        }
+        Ok(())
+    }
+
+    /// Queues a text message and starts delivering it.
+    pub fn chat_send_text(self: &Arc<Self>, peer: &str, text: String) {
+        let msg = chat::Message {
+            id: chat::new_id(),
+            ts: chat::now_ms(),
+            outgoing: true,
+            body: chat::Body::Text(text),
+            status: chat::Status::Sending,
+            path: None,
+        };
+        self.chat_queue(peer, msg);
+    }
+
+    /// Queues each file as an attachment. Folders can't be attachments
+    /// (use Send for those); returns how many paths were skipped.
+    pub fn chat_send_files(self: &Arc<Self>, peer: &str, paths: Vec<PathBuf>) -> usize {
+        let mut skipped = 0;
+        for path in paths {
+            let Ok(md) = std::fs::metadata(&path) else {
+                skipped += 1;
+                continue;
+            };
+            if !md.is_file() {
+                skipped += 1;
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let msg = chat::Message {
+                id: chat::new_id(),
+                ts: chat::now_ms(),
+                outgoing: true,
+                body: chat::Body::File {
+                    kind: chat::FileKind::of(&name),
+                    name,
+                    size: md.len(),
+                },
+                status: chat::Status::Sending,
+                path: Some(path),
+            };
+            self.chat_queue(peer, msg);
+        }
+        skipped
+    }
+
+    fn chat_queue(self: &Arc<Self>, peer: &str, msg: chat::Message) {
+        if let Err(e) = self.chat.lock().unwrap().add(peer, msg.clone()) {
+            log::warn!("chat: {e:#}");
+        }
+        self.notify();
+        self.spawn_deliver(peer.to_string(), msg);
+    }
+
+    pub fn chat_retry(self: &Arc<Self>, peer: &str, id: &str) {
+        let msg = {
+            let mut store = self.chat.lock().unwrap();
+            let msg = store.messages(peer).iter().find(|m| m.id == id).cloned();
+            if msg.is_some() {
+                let _ = store.set_status(peer, id, chat::Status::Sending);
+            }
+            msg
+        };
+        if let Some(msg) = msg {
+            self.notify();
+            self.spawn_deliver(peer.to_string(), msg);
+        }
+    }
+
+    /// Retries undelivered messages to `peer`, at most every 30 seconds
+    /// (called when the device shows up on the network).
+    pub fn chat_retry_failed(self: &Arc<Self>, peer: &str) {
+        let failed = self.chat.lock().unwrap().failed(peer);
+        if failed.is_empty() {
+            return;
+        }
+        {
+            let mut last = self.chat_retry.lock().unwrap();
+            if last
+                .get(peer)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(25))
+            {
+                return;
+            }
+            last.insert(peer.to_string(), std::time::Instant::now());
+        }
+        for m in failed {
+            self.chat_retry(peer, &m.id);
+        }
+    }
+
+    fn spawn_deliver(self: &Arc<Self>, peer: String, msg: chat::Message) {
+        let node = self.clone();
+        self.rt.spawn(async move {
+            let res = node.deliver(&peer, &msg).await;
+            let status = match res {
+                Ok(()) => chat::Status::Sent,
+                Err(e) => {
+                    let name = node.device_name(&peer).unwrap_or_default();
+                    log::debug!("chat delivery to {name} failed: {e:#}");
+                    chat::Status::Failed(describe_failure(&e, &name))
+                }
+            };
+            let _ = node.chat.lock().unwrap().set_status(&peer, &msg.id, status);
+            node.chat_progress.lock().unwrap().remove(&msg.id);
+            node.notify();
+        });
+    }
+
+    async fn deliver(self: &Arc<Self>, peer: &str, msg: &chat::Message) -> Result<()> {
+        let mut s = self.connect(&Target::Device(peer.to_string())).await?;
+        let res = match &msg.body {
+            chat::Body::Text(text) => {
+                async {
+                    let req = Request::ChatText {
+                        id: msg.id.clone(),
+                        ts: msg.ts,
+                        text: text.clone(),
+                    };
+                    write_msg(&mut s, &Msg::Request(req)).await?;
+                    match expect_msg(&mut s).await? {
+                        Msg::Accepted => Ok(()),
+                        other => bail!("unexpected reply {other:?}"),
+                    }
+                }
+                .await
+            }
+            chat::Body::File { name, size, .. } => {
+                self.deliver_file(&mut s, peer, msg, name, *size).await
+            }
+        };
+        s.finish().await;
+        res
+    }
+
+    async fn deliver_file(
+        &self,
+        s: &mut Stream,
+        peer: &str,
+        msg: &chat::Message,
+        name: &str,
+        size: u64,
+    ) -> Result<()> {
+        let path = msg
+            .path
+            .clone()
+            .ok_or_else(|| anyhow!("attachment has no file"))?;
+        let req = Request::ChatFile {
+            id: msg.id.clone(),
+            ts: msg.ts,
+            name: name.to_string(),
+            size,
+        };
+        write_msg(s, &Msg::Request(req)).await?;
+        match expect_msg(s).await? {
+            Msg::Done => return Ok(()), // they already have it
+            Msg::Accepted => {}
+            other => bail!("unexpected reply {other:?}"),
+        }
+        let peer_name = self.device_name(peer).unwrap_or_default();
+        let t = self.new_transfer(Direction::Outgoing, &peer_name, name.to_string());
+        *t.transport.lock().unwrap() = Some(s.kind());
+        t.set(TransferState::Running);
+        let prog = t.progress.clone();
+        self.chat_progress
+            .lock()
+            .unwrap()
+            .insert(msg.id.clone(), prog.clone());
+        let res = cancellable(&prog, async {
+            send_blob(s, &path, size, &prog).await?;
+            match sync::recv(s, &prog).await? {
+                Msg::Accepted => Ok(()),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        })
+        .await;
+        if res.is_err() && prog.is_cancelled() {
+            let _ = write_msg(s, &Msg::Cancelled).await;
+        }
+        let summary = res.as_ref().map(|_| single_file_summary(size));
+        self.finish(
+            &t,
+            summary.map_err(|e| anyhow!("{}", describe_failure(e, &peer_name))),
+        );
+        res
+    }
+}
+
+fn single_file_summary(size: u64) -> Summary {
+    Summary {
+        files_total: 1,
+        files_transferred: 1,
+        bytes_sent: size,
+        bytes_logical: size,
+        ..Default::default()
+    }
+}
+
+/// Streams one file as `Data` chunks followed by `FileEnd` with its hash.
+async fn send_blob(
+    s: &mut Stream,
+    path: &std::path::Path,
+    size: u64,
+    prog: &Progress,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt as _;
+    prog.total_files.store(1, Ordering::Relaxed);
+    prog.total_bytes.store(size, Ordering::Relaxed);
+    prog.mark_started();
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; crate::protocol::CHUNK];
+    loop {
+        if prog.is_cancelled() {
+            return Err(sync::Abort::Local.into());
+        }
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        write_msg(s, &Msg::Data(buf[..n].to_vec())).await?;
+        prog.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    write_msg(
+        s,
+        &Msg::FileEnd {
+            hash: *hasher.finalize().as_bytes(),
+        },
+    )
+    .await?;
+    prog.done_files.store(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Receives `send_blob`'s stream into `target` (via a temp file, verified
+/// against the sender's hash before it's moved into place).
+async fn receive_blob(
+    s: &mut Stream,
+    target: &std::path::Path,
+    size: u64,
+    prog: &Progress,
+) -> Result<()> {
+    use std::io::Write as _;
+    prog.total_files.store(1, Ordering::Relaxed);
+    prog.total_bytes.store(size, Ordering::Relaxed);
+    prog.mark_started();
+    let tmp = target.with_extension("filesync-part");
+    let res = async {
+        let mut f = std::fs::File::create(&tmp)?;
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            match sync::recv(s, prog).await? {
+                Msg::Data(d) => {
+                    hasher.update(&d);
+                    f.write_all(&d)?;
+                    prog.done_bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
+                }
+                Msg::FileEnd { hash } => {
+                    f.sync_all()?;
+                    if hasher.finalize().as_bytes() != &hash {
+                        bail!("checksum mismatch");
+                    }
+                    break;
+                }
+                other => bail!("unexpected {other:?} during attachment"),
+            }
+        }
+        std::fs::rename(&tmp, target)?;
+        prog.done_files.store(1, Ordering::Relaxed);
+        anyhow::Ok(())
+    }
+    .await;
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }

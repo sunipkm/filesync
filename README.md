@@ -3,6 +3,7 @@
 AirDrop-style file sending and rsync-style folder sync between your own machines,
 on Windows, macOS and Linux.
 
+- **Chat** with paired devices: text, links, photos, videos and documents.
 - **Send**: drop files or folders on the window, use the tray menu, or right-click
   **Send with FileSync** in Explorer / Finder / Nautilus / Dolphin / Nemo / Caja.
   Pick a device and, for paired devices, the destination folder on that device.
@@ -12,6 +13,25 @@ on Windows, macOS and Linux.
   folders. Re-pulling only transfers what changed.
 - **Discovery**: devices on the LAN find each other over mDNS. Devices elsewhere
   (VPN, remote servers) can be added by `host[:port]`.
+
+## Chat
+
+Paired devices can chat: text (URLs become clickable links) and attachments of any kind. Images
+show inline. Videos, audio and documents appear as cards with **Open** and **Show in Folder**.
+Drop files on the Chat tab, or use the paperclip, to attach them to the open conversation.
+Enter sends a message; Shift+Enter starts a new line.
+
+- History is stored per device in the app's config folder (`chat/<device-id>.jsonl`). Received
+  attachments are saved in `chat/media/<device-id>/`. Sent attachments stay where they are.
+- Each message shows when it's delivered (✓). A message that can't be delivered is marked, can
+  be retried by hand, and is retried automatically when the device is reachable again (checked
+  on mDNS announcements and every 30 s). Receivers ignore duplicates, so a retry never posts twice.
+- Attachments go over the same encrypted QUIC/TCP connection as file transfers. They show
+  progress and speed in the bubble and in Transfers, and can be cancelled there.
+- From the command line: `filesync msg laptop "text" [--file photo.jpg]` and
+  `filesync history laptop`.
+
+Audio/video calls are planned.
 
 ## How syncing works
 

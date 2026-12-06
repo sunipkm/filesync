@@ -29,6 +29,17 @@ pub enum Request {
     Push(PushOffer),
     /// The client fetches `paths` (remote paths) from the server.
     Pull { paths: Vec<String>, delete: bool },
+    /// A chat message (paired devices only).
+    ChatText { id: String, ts: i64, text: String },
+    /// A chat attachment. The server answers `Accepted` (send the data:
+    /// `Data` chunks then `FileEnd`, acknowledged by another `Accepted`)
+    /// or `Done` (already received, e.g. a retry after a lost ack).
+    ChatFile {
+        id: String,
+        ts: i64,
+        name: String,
+        size: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

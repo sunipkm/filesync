@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Id, Label, RichText, Sense, Ui};
 use egui_phosphor::regular as ic;
 
+use crate::chat;
 use crate::config::Share;
 use crate::fsutil::{human_bytes, human_duration, human_rate};
 use crate::identity::short_id;
@@ -38,6 +39,18 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         viewport = viewport.with_app_id(integration::APP_ID);
+    }
+    // Dev-only: FILESYNC_WINDOW=WxH (UI snapshots).
+    #[cfg(debug_assertions)]
+    if let Some((w, h)) = std::env::var("FILESYNC_WINDOW")
+        .ok()
+        .and_then(|v| {
+            v.split_once('x')
+                .map(|(w, h)| (w.parse::<f32>(), h.parse::<f32>()))
+        })
+        .and_then(|(w, h)| Some((w.ok()?, h.ok()?)))
+    {
+        viewport = viewport.with_inner_size([w, h]);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -98,6 +111,7 @@ fn plural(n: u64, one: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Devices,
+    Chat,
     Browse,
     Transfers,
     Settings,
@@ -439,8 +453,18 @@ struct App {
     integration_installed: bool,
     offer_dest: HashMap<u64, PathBuf>,
     seen_prompts: HashSet<u64>,
+    chat_peer: Option<String>,
+    composer: String,
+    thumbs: HashMap<String, Thumb>,
     #[cfg(debug_assertions)]
     snapshot: Option<dev::Snapshot>,
+}
+
+/// Inline image preview state, keyed by message ID.
+enum Thumb {
+    Loading(Slot<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    Failed,
 }
 
 /// Dev-only: `FILESYNC_SNAPSHOT=out.png [FILESYNC_SNAPSHOT_DELAY=secs]
@@ -519,12 +543,16 @@ impl App {
             integration_installed: integration::is_installed(),
             offer_dest: Default::default(),
             seen_prompts: Default::default(),
+            chat_peer: None,
+            composer: String::new(),
+            thumbs: HashMap::new(),
             #[cfg(debug_assertions)]
             snapshot: dev::Snapshot::from_env(),
         };
         if cfg!(debug_assertions) {
             app.tab = match std::env::var("FILESYNC_TAB").as_deref() {
                 Ok("browse") => Tab::Browse,
+                Ok("chat") => Tab::Chat,
                 Ok("transfers") => Tab::Transfers,
                 Ok("settings") => Tab::Settings,
                 _ => app.tab,
@@ -589,6 +617,27 @@ impl App {
                 UiEvent::Send(paths) => {
                     Self::show_and_focus(ctx);
                     self.open_send(paths, None);
+                }
+                UiEvent::Chat(peer) => {
+                    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+                    let viewing = self.tab == Tab::Chat && self.chat_peer.as_deref() == Some(&peer);
+                    if !(focused && viewing) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
+                    if focused && !viewing {
+                        let name = self.node.device_name(&peer).unwrap_or_default();
+                        let preview = self
+                            .node
+                            .chat
+                            .lock()
+                            .unwrap()
+                            .last(&peer)
+                            .map(|m| m.preview())
+                            .unwrap_or_default();
+                        self.toast(format!("{name}: {preview}"), true);
+                    }
                 }
             }
         }
@@ -688,8 +737,10 @@ impl App {
             .filter(|t| !t.is_finished())
             .count();
         let prompts = self.node.prompts.lock().unwrap().len();
+        let unread: usize = self.node.chat.lock().unwrap().unread.values().sum();
         let items = [
             (Tab::Devices, ic::DEVICES, "Devices", prompts),
+            (Tab::Chat, ic::CHAT_CIRCLE, "Chat", unread),
             (Tab::Browse, ic::FOLDER_OPEN, "Browse", 0),
             (Tab::Transfers, ic::ARROWS_DOWN_UP, "Transfers", active),
             (Tab::Settings, ic::GEAR_SIX, "Settings", 0),
@@ -821,6 +872,10 @@ impl App {
                     if ui.button("Browse").clicked() {
                         self.browse = Some(RemoteBrowser::new(&node, p.id.clone(), String::new()));
                         self.tab = Tab::Browse;
+                    }
+                    if ui.button("Chat").clicked() {
+                        self.chat_peer = Some(p.id.clone());
+                        self.tab = Tab::Chat;
                     }
                     if ui.button("Send…").clicked() {
                         self.pick_and_send(Some(Target::Device(p.id.clone())));
@@ -1794,7 +1849,11 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.open_send(dropped, None);
+            match (&self.tab, self.chat_peer.clone()) {
+                // In a conversation, dropped files become attachments.
+                (Tab::Chat, Some(peer)) => self.attach(&peer, dropped),
+                _ => self.open_send(dropped, None),
+            }
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
@@ -1809,13 +1868,519 @@ impl App {
                 egui::Stroke::new(1.5, ACCENT),
                 egui::StrokeKind::Inside,
             );
+            let label = match (&self.tab, &self.chat_peer) {
+                (Tab::Chat, Some(peer)) => format!(
+                    "Drop to send to {}",
+                    self.node.device_name(peer).unwrap_or_default()
+                ),
+                _ => "Drop to send".to_string(),
+            };
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop to send",
+                label,
                 theme::semibold(22.0),
                 TEXT,
             );
+        }
+    }
+}
+
+// ───────────────────────────────── chat ─────────────────────────────────
+
+impl App {
+    fn attach(&mut self, peer: &str, paths: Vec<PathBuf>) {
+        let skipped = self.node.chat_send_files(peer, paths);
+        if skipped > 0 {
+            self.toast(
+                format!(
+                    "{} skipped: folders can't be attached (use Send)",
+                    plural(skipped as u64, "item")
+                ),
+                false,
+            );
+        }
+    }
+
+    fn send_composer(&mut self, peer: &str) {
+        let text = self.composer.trim().to_string();
+        if !text.is_empty() {
+            self.node.chat_send_text(peer, text);
+            self.composer.clear();
+        }
+    }
+
+    fn chat_tab(&mut self, ui: &mut Ui) {
+        let node = self.node.clone();
+        let cfg = node.config.lock().unwrap().clone();
+        let online: HashSet<String> = node.discovered.lock().unwrap().keys().cloned().collect();
+        if cfg.peers.is_empty() {
+            header(ui, "Chat", |_| {});
+            ui.label(dim("Pair with a device to chat"));
+            return;
+        }
+        if self.chat_peer.as_ref().is_none_or(|p| !cfg.is_paired(p)) {
+            self.chat_peer = cfg.peers.first().map(|p| p.id.clone());
+        }
+
+        // Conversation list, most recent first.
+        let mut convos: Vec<(String, String, Option<chat::Message>, usize)> = {
+            let mut store = node.chat.lock().unwrap();
+            cfg.peers
+                .iter()
+                .map(|p| {
+                    let last = store.last(&p.id);
+                    let unread = store.unread.get(&p.id).copied().unwrap_or(0);
+                    (p.id.clone(), p.name.clone(), last, unread)
+                })
+                .collect()
+        };
+        convos.sort_by_key(|c| std::cmp::Reverse(c.2.as_ref().map(|m| m.ts).unwrap_or(0)));
+
+        egui::Panel::left("chat_list")
+            .exact_size(230.0)
+            .resizable(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 0,
+                right: 12,
+                top: 0,
+                bottom: 0,
+            }))
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                header(ui, "Chat", |_| {});
+                egui::ScrollArea::vertical()
+                    .id_salt("chat_list_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (id, name, last, unread) in &convos {
+                            let selected = self.chat_peer.as_deref() == Some(id);
+                            let (_, resp) = theme::row_ex(ui, 52.0, selected, false, |ui| {
+                                theme::status_dot(
+                                    ui,
+                                    if online.contains(id) { OK } else { TEXT_FAINT },
+                                );
+                                let preview = last
+                                    .as_ref()
+                                    .map(|m| {
+                                        let p = m.preview();
+                                        if m.outgoing { format!("You: {p}") } else { p }
+                                    })
+                                    .unwrap_or_default();
+                                let w = ui.available_width() - if *unread > 0 { 26.0 } else { 0.0 };
+                                ui.allocate_ui(egui::vec2(w.max(40.0), 44.0), |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.add_space(5.0);
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(name)
+                                                    .font(theme::medium(13.5))
+                                                    .color(TEXT),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(Label::new(faint(preview)).truncate());
+                                    });
+                                });
+                                if *unread > 0 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(unread.to_string())
+                                                    .font(theme::medium(11.0))
+                                                    .color(ACCENT),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            if resp.clicked() {
+                                self.chat_peer = Some(id.clone());
+                            }
+                        }
+                    });
+            });
+
+        let Some(peer) = self.chat_peer.clone() else {
+            return;
+        };
+        let peer_name = cfg.peer(&peer).map(|p| p.name.clone()).unwrap_or_default();
+        let is_online = online.contains(&peer);
+        if ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)) {
+            node.chat.lock().unwrap().unread.remove(&peer);
+        }
+
+        // Header
+        egui::Panel::top("chat_header")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 16,
+                right: 0,
+                top: 0,
+                bottom: 8,
+            }))
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(32.0);
+                    theme::status_dot(ui, if is_online { OK } else { TEXT_FAINT });
+                    ui.label(
+                        RichText::new(&peer_name)
+                            .font(theme::semibold(15.0))
+                            .color(TEXT),
+                    );
+                    ui.label(faint(if is_online { "online" } else { "offline" }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button(theme::icon(ic::DOTS_THREE).color(TEXT_DIM), |ui| {
+                            if ui.button("Send Folder…").clicked() {
+                                ui.close();
+                                if let Some(dirs) = rfd::FileDialog::new().pick_folders() {
+                                    self.open_send(dirs, Some(Target::Device(peer.clone())));
+                                }
+                            }
+                            if ui
+                                .button(RichText::new("Clear History").color(DANGER))
+                                .clicked()
+                            {
+                                let _ = node.chat.lock().unwrap().clear(&peer);
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            });
+
+        // Composer
+        egui::Panel::bottom("chat_composer")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 16,
+                right: 0,
+                top: 10,
+                bottom: 0,
+            }))
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::ghost_icon(ic::PAPERCLIP))
+                        .on_hover_text("Attach files")
+                        .clicked()
+                        && let Some(files) = rfd::FileDialog::new().pick_files()
+                    {
+                        self.attach(&peer, files);
+                    }
+                    let id = Id::unique("chat_composer");
+                    // Enter sends; Shift+Enter inserts a newline.
+                    let enter = ui.memory(|m| m.has_focus(id))
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let w = ui.available_width() - 44.0;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.composer)
+                            .id(id)
+                            .hint_text("Message")
+                            .desired_rows(1)
+                            .desired_width(w.max(80.0))
+                            .return_key(Some(egui::KeyboardShortcut::new(
+                                egui::Modifiers::SHIFT,
+                                egui::Key::Enter,
+                            ))),
+                    );
+                    let can = !self.composer.trim().is_empty();
+                    let send = ui
+                        .add_enabled(can, theme::primary_icon(ic::PAPER_PLANE_RIGHT, ""))
+                        .on_hover_text("Send (Enter)")
+                        .clicked();
+                    if (enter || send) && can {
+                        self.send_composer(&peer);
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                });
+            });
+
+        // Messages
+        let msgs = node.chat.lock().unwrap().messages(&peer).clone();
+        let progress = node.chat_progress.lock().unwrap().clone();
+        let mut retry: Option<String> = None;
+        let mut delete: Option<String> = None;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 16,
+                right: 4,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("chat_msgs", &peer))
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if msgs.is_empty() {
+                            ui.add_space(20.0);
+                            ui.vertical_centered(|ui| ui.label(dim("No messages yet")));
+                        }
+                        let mut last_day: Option<chrono::NaiveDate> = None;
+                        for m in &msgs {
+                            let when = local_time(m.ts);
+                            if let Some(t) = when
+                                && last_day != Some(t.date_naive())
+                            {
+                                last_day = Some(t.date_naive());
+                                ui.add_space(8.0);
+                                ui.vertical_centered(|ui| ui.label(faint(day_label(t))));
+                                ui.add_space(4.0);
+                            }
+                            let align = if m.outgoing {
+                                egui::Align::Max
+                            } else {
+                                egui::Align::Min
+                            };
+                            ui.with_layout(egui::Layout::top_down(align), |ui| {
+                                let max_w = (ui.available_width() * 0.72).max(200.0);
+                                let resp =
+                                    self.bubble(ui, m, max_w, progress.get(&m.id), &mut retry);
+                                resp.context_menu(|ui| {
+                                    if let chat::Body::Text(t) = &m.body
+                                        && ui.button("Copy").clicked()
+                                    {
+                                        ui.ctx().copy_text(t.clone());
+                                        ui.close();
+                                    }
+                                    if let Some(path) = &m.path {
+                                        if ui.button("Open").clicked() {
+                                            let _ = opener::open(path);
+                                            ui.close();
+                                        }
+                                        if ui.button("Show in Folder").clicked() {
+                                            let _ = opener::reveal(path);
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button(RichText::new("Delete").color(DANGER)).clicked() {
+                                        delete = Some(m.id.clone());
+                                        ui.close();
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+        if let Some(id) = retry {
+            node.chat_retry(&peer, &id);
+        }
+        if let Some(id) = delete {
+            let _ = node.chat.lock().unwrap().delete(&peer, &id);
+            self.thumbs.remove(&id);
+        }
+    }
+
+    /// One message bubble. Returns its response (for the context menu).
+    fn bubble(
+        &mut self,
+        ui: &mut Ui,
+        m: &chat::Message,
+        max_w: f32,
+        progress: Option<&Arc<crate::sync::Progress>>,
+        retry: &mut Option<String>,
+    ) -> egui::Response {
+        let fill = if m.outgoing {
+            Color32::from_rgb(0x1f, 0x3a, 0x5f)
+        } else {
+            theme::RAISED
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_max_width(max_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                match &m.body {
+                    chat::Body::Text(text) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (is_link, part) in chat::split_links(text) {
+                                if is_link {
+                                    if ui.link(RichText::new(part).color(ACCENT)).clicked() {
+                                        let _ = opener::open_browser(part);
+                                    }
+                                } else {
+                                    ui.add(Label::new(RichText::new(part).color(TEXT)).wrap());
+                                }
+                            }
+                        });
+                    }
+                    chat::Body::File { name, size, kind } => {
+                        let path = m.path.clone().filter(|p| p.exists());
+                        let shown_preview = match &path {
+                            Some(p) if chat::FileKind::previewable(name) => {
+                                self.preview(ui, &m.id, p)
+                            }
+                            _ => false,
+                        };
+                        if !shown_preview {
+                            file_card(ui, name, *size, *kind, path.as_deref());
+                        }
+                    }
+                }
+                if let Some(p) = progress
+                    && m.status == chat::Status::Sending
+                {
+                    theme::progress_bar(ui, p.fraction(), ACCENT);
+                    let mut t = format!("{:.0}%", p.fraction() * 100.0);
+                    if let Some(r) = p.rate() {
+                        t += &format!(" · {}", human_rate(r));
+                    }
+                    ui.label(faint(t));
+                }
+                // Time and delivery status.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let time = local_time(m.ts)
+                        .map(|t| t.format("%H:%M").to_string())
+                        .unwrap_or_default();
+                    ui.label(faint(time));
+                    if m.outgoing {
+                        match &m.status {
+                            chat::Status::Sending => {
+                                ui.label(theme::icon(ic::CLOCK).color(TEXT_FAINT).small());
+                            }
+                            chat::Status::Sent => {
+                                ui.label(theme::icon(ic::CHECK).color(TEXT_FAINT).small())
+                                    .on_hover_text("Delivered");
+                            }
+                            chat::Status::Failed(e) => {
+                                ui.label(RichText::new(e).small().color(DANGER));
+                                if ui.link(RichText::new("Retry").small()).clicked() {
+                                    *retry = Some(m.id.clone());
+                                }
+                            }
+                            chat::Status::Received => {}
+                        }
+                    }
+                });
+            })
+            .response
+    }
+
+    /// Draws an inline image preview, loading it in the background.
+    /// Returns false if it can't be shown (caller falls back to a card).
+    fn preview(&mut self, ui: &mut Ui, id: &str, path: &std::path::Path) -> bool {
+        const MAX: f32 = 280.0;
+        let entry = self.thumbs.entry(id.to_string()).or_insert_with(|| {
+            let slot: Slot<Option<egui::ColorImage>> = Arc::new(Mutex::new(None));
+            let (s, p, ctx) = (slot.clone(), path.to_path_buf(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let img = image::open(&p).ok().map(|img| {
+                    // 2x for HiDPI displays.
+                    let t = img
+                        .thumbnail((MAX * 2.0) as u32, (MAX * 2.0) as u32)
+                        .to_rgba8();
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [t.width() as usize, t.height() as usize],
+                        t.as_raw(),
+                    )
+                });
+                *s.lock().unwrap() = Some(img);
+                ctx.request_repaint();
+            });
+            Thumb::Loading(slot)
+        });
+        if let Thumb::Loading(slot) = entry
+            && let Some(result) = take(slot)
+        {
+            *entry = match result {
+                Some(img) => Thumb::Ready(ui.ctx().load_texture(
+                    format!("thumb-{id}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )),
+                None => Thumb::Failed,
+            };
+        }
+        match entry {
+            Thumb::Loading(_) => {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(MAX, MAX * 0.6), Sense::hover());
+                ui.put(rect, egui::Spinner::new());
+                true
+            }
+            Thumb::Ready(tex) => {
+                // The texture is decoded at up to 2x MAX for HiDPI: fit it
+                // in MAX points, never upscaling small images.
+                let size = tex.resolution_vec2();
+                let shown = size * (MAX / size.x.max(size.y)).min(1.0);
+                let r = ui
+                    .add(
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    let _ = opener::open(path);
+                }
+                true
+            }
+            Thumb::Failed => false,
+        }
+    }
+}
+
+fn local_time(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).single()
+}
+
+fn day_label(t: chrono::DateTime<chrono::Local>) -> String {
+    let today = chrono::Local::now().date_naive();
+    let d = t.date_naive();
+    if d == today {
+        "Today".into()
+    } else if Some(d) == today.pred_opt() {
+        "Yesterday".into()
+    } else {
+        t.format("%a, %b %-d, %Y").to_string()
+    }
+}
+
+fn file_card(
+    ui: &mut Ui,
+    name: &str,
+    size: u64,
+    kind: chat::FileKind,
+    path: Option<&std::path::Path>,
+) {
+    let glyph = match kind {
+        chat::FileKind::Image => ic::IMAGE,
+        chat::FileKind::Video => ic::FILM_STRIP,
+        chat::FileKind::Audio => ic::MUSIC_NOTES,
+        chat::FileKind::Document => ic::FILE_TEXT,
+    };
+    ui.horizontal(|ui| {
+        ui.label(theme::icon(glyph).size(26.0).color(TEXT_DIM));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                Label::new(RichText::new(name).font(theme::medium(13.5)).color(TEXT)).truncate(),
+            );
+            ui.label(faint(human_bytes(size)));
+        });
+    });
+    match path {
+        Some(p) => {
+            ui.horizontal(|ui| {
+                if ui.small_button("Open").clicked() {
+                    let _ = opener::open(p);
+                }
+                if ui.small_button("Show in Folder").clicked() {
+                    let _ = opener::reveal(p);
+                }
+            });
+        }
+        None => {
+            ui.label(faint("File not available"));
         }
     }
 }
@@ -1894,6 +2459,7 @@ impl eframe::App for App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.devices_tab(ui));
                 }
+                Tab::Chat => self.chat_tab(ui),
                 Tab::Browse => self.browse_tab(ui),
                 Tab::Transfers => self.transfers_tab(ui),
                 Tab::Settings => self.settings_tab(ui),

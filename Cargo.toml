@@ -18,10 +18,11 @@ egui-phosphor = "0.15.0"
 env_logger = "0.11.12"
 fast_rsync = "0.2.0"
 hostname = "0.4.2"
-image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp"] }
 interprocess = "2.4.11"
 log = "0.4.35"
 mdns-sd = "0.22.1"
+opener = { version = "0.9.0", features = ["reveal"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rand = "0.10.4"

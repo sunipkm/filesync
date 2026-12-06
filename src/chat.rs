@@ -1,0 +1,296 @@
+//! Chat with paired devices: text (with clickable URLs) and attachments
+//! (images, videos, documents: any file).
+//!
+//! History is stored per device as JSON lines in `<home>/chat/<id>.jsonl`.
+//! Received attachments are saved under `<home>/chat/media/<id>/`; sent
+//! ones are referenced at their original location (no copy).
+//!
+//! Delivery: each message carries a random ID. The receiver stores it
+//! once (retries after a lost acknowledgement don't duplicate it) and
+//! acknowledges; failed messages are retried on demand and automatically
+//! when the device reappears on the network.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileKind {
+    Image,
+    Video,
+    Audio,
+    Document,
+}
+
+impl FileKind {
+    pub fn of(name: &str) -> FileKind {
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff" => {
+                FileKind::Image
+            }
+            "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "wmv" => FileKind::Video,
+            "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" => FileKind::Audio,
+            _ => FileKind::Document,
+        }
+    }
+
+    /// Whether the bundled decoders can show an inline preview.
+    pub fn previewable(name: &str) -> bool {
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Body {
+    Text(String),
+    File {
+        name: String,
+        size: u64,
+        kind: FileKind,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Status {
+    Sending,
+    Sent,
+    Failed(String),
+    Received,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    /// Milliseconds since the Unix epoch, from the sender's clock.
+    pub ts: i64,
+    pub outgoing: bool,
+    pub body: Body,
+    pub status: Status,
+    /// For attachments: the sender's original file, or where the receiver
+    /// saved it.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+impl Message {
+    pub fn preview(&self) -> String {
+        match &self.body {
+            Body::Text(t) => t.lines().next().unwrap_or("").to_string(),
+            Body::File { name, kind, .. } => match kind {
+                FileKind::Image => format!("Photo · {name}"),
+                FileKind::Video => format!("Video · {name}"),
+                FileKind::Audio => format!("Audio · {name}"),
+                FileKind::Document => name.clone(),
+            },
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn new_id() -> String {
+    format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    )
+}
+
+/// Splits text into plain runs and URLs, for rendering links.
+pub fn split_links(text: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = ["https://", "http://"]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    {
+        if start > 0 {
+            out.push((false, &rest[..start]));
+        }
+        let tail = &rest[start..];
+        let mut end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+            .unwrap_or(tail.len());
+        // Trailing punctuation is almost never part of the URL.
+        while end > 0
+            && matches!(
+                tail.as_bytes()[end - 1],
+                b'.' | b',' | b')' | b'!' | b'?' | b';' | b':' | b'\''
+            )
+        {
+            end -= 1;
+        }
+        let scheme_len = if tail.starts_with("https://") { 8 } else { 7 };
+        if end <= scheme_len {
+            out.push((false, &tail[..scheme_len]));
+            rest = &tail[scheme_len..];
+            continue;
+        }
+        out.push((true, &tail[..end]));
+        rest = &tail[end..];
+    }
+    if !rest.is_empty() {
+        out.push((false, rest));
+    }
+    out
+}
+
+/// All conversations, loaded lazily per device.
+pub struct Store {
+    dir: PathBuf,
+    convos: HashMap<String, Vec<Message>>,
+    pub unread: HashMap<String, usize>,
+}
+
+impl Store {
+    pub fn new(home: &Path) -> Store {
+        Store {
+            dir: home.join("chat"),
+            convos: HashMap::new(),
+            unread: HashMap::new(),
+        }
+    }
+
+    fn file(&self, peer: &str) -> PathBuf {
+        self.dir.join(format!("{peer}.jsonl"))
+    }
+
+    pub fn media_dir(&self, peer: &str) -> PathBuf {
+        self.dir.join("media").join(peer)
+    }
+
+    pub fn messages(&mut self, peer: &str) -> &mut Vec<Message> {
+        if !self.convos.contains_key(peer) {
+            let mut msgs: Vec<Message> = std::fs::read_to_string(self.file(peer))
+                .map(|t| {
+                    t.lines()
+                        .filter_map(|l| serde_json::from_str(l).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A message still "Sending" when the app last exited never
+            // finished.
+            for m in &mut msgs {
+                if m.status == Status::Sending {
+                    m.status = Status::Failed("Interrupted".into());
+                }
+            }
+            self.convos.insert(peer.to_string(), msgs);
+        }
+        self.convos.get_mut(peer).unwrap()
+    }
+
+    pub fn last(&mut self, peer: &str) -> Option<Message> {
+        self.messages(peer).last().cloned()
+    }
+
+    pub fn contains(&mut self, peer: &str, id: &str) -> bool {
+        self.messages(peer).iter().any(|m| m.id == id)
+    }
+
+    pub fn add(&mut self, peer: &str, msg: Message) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let line = serde_json::to_string(&msg)? + "\n";
+        let msgs = self.messages(peer);
+        msgs.push(msg);
+        msgs.sort_by_key(|m| m.ts);
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.file(peer))
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .context("saving chat history")
+    }
+
+    pub fn set_status(&mut self, peer: &str, id: &str, status: Status) -> Result<()> {
+        if let Some(m) = self.messages(peer).iter_mut().find(|m| m.id == id) {
+            m.status = status;
+        }
+        self.rewrite(peer)
+    }
+
+    pub fn delete(&mut self, peer: &str, id: &str) -> Result<()> {
+        self.messages(peer).retain(|m| m.id != id);
+        self.rewrite(peer)
+    }
+
+    pub fn clear(&mut self, peer: &str) -> Result<()> {
+        self.messages(peer).clear();
+        self.rewrite(peer)
+    }
+
+    fn rewrite(&mut self, peer: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut text = String::new();
+        for m in self.messages(peer).iter() {
+            text += &serde_json::to_string(m)?;
+            text.push('\n');
+        }
+        let path = self.file(peer);
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn failed(&mut self, peer: &str) -> Vec<Message> {
+        self.messages(peer)
+            .iter()
+            .filter(|m| m.outgoing && matches!(m.status, Status::Failed(_)))
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_links() {
+        let parts = split_links("see https://example.com/a?b=1, and http://x.io.");
+        assert_eq!(
+            parts,
+            vec![
+                (false, "see "),
+                (true, "https://example.com/a?b=1"),
+                (false, ", and "),
+                (true, "http://x.io"),
+                (false, "."),
+            ]
+        );
+        assert_eq!(split_links("no links"), vec![(false, "no links")]);
+        assert_eq!(split_links("https://"), vec![(false, "https://")]);
+    }
+
+    #[test]
+    fn store_roundtrip_and_dedupe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::new(dir.path());
+        let m = Message {
+            id: "a".into(),
+            ts: 1,
+            outgoing: true,
+            body: Body::Text("hi".into()),
+            status: Status::Sending,
+            path: None,
+        };
+        s.add("peer", m).unwrap();
+        s.set_status("peer", "a", Status::Sent).unwrap();
+        let mut s2 = Store::new(dir.path());
+        assert_eq!(s2.messages("peer").len(), 1);
+        assert_eq!(s2.messages("peer")[0].status, Status::Sent);
+        assert!(s2.contains("peer", "a"));
+    }
+}
