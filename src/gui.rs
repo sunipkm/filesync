@@ -1,28 +1,26 @@
-//! The desktop window: devices (pair / send / browse), a remote file
-//! browser for pulling, transfers with progress, and settings. Plus the
-//! modal send dialog (opened by drag-and-drop onto the window, the tray,
-//! a device's "Send…" button, or the OS context menu via IPC) and modal
-//! prompts for pair requests and incoming offers.
-//!
-//! Look and window behaviour follow kicad-auto-importer: custom title bar,
-//! dark theme with a blue accent, Phosphor icons, and close-to-tray.
+//! The desktop window: devices, a remote file browser for pulling,
+//! transfers, and settings, plus the send dialog (drag-and-drop, tray,
+//! context menu via IPC) and prompts for pair requests and incoming offers.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Id, RichText};
+use egui::{Color32, Id, Label, RichText, Sense, Ui};
 use egui_phosphor::regular as ic;
 
 use crate::config::Share;
-use crate::fsutil::human_bytes;
+use crate::fsutil::{human_bytes, human_duration, human_rate};
 use crate::identity::short_id;
 use crate::node::{Answer, Direction, Node, PromptKind, Target, TransferState, UiEvent};
 use crate::protocol::DirEntry;
-use crate::theme::{self, ACCENT, DANGER, OK, SIDEBAR_BG, TITLE_BAR_BG, WARN};
+use crate::theme::{
+    self, ACCENT, BORDER, DANGER, OK, SURFACE, TEXT, TEXT_DIM, TEXT_FAINT, WARN, dim, faint,
+};
+use crate::transport::Preference;
 use crate::{discovery, icon, integration, tray, window_chrome};
 
 pub fn run(node: Arc<Node>) -> eframe::Result<()> {
@@ -32,8 +30,8 @@ pub fn run(node: Arc<Node>) -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("FileSync")
-        .with_inner_size([980.0, 680.0])
-        .with_min_inner_size([720.0, 480.0])
+        .with_inner_size([960.0, 640.0])
+        .with_min_inner_size([720.0, 460.0])
         .with_decorations(false)
         .with_drag_and_drop(true)
         .with_icon(icon::app_icon());
@@ -81,12 +79,38 @@ fn take<T>(slot: &Slot<T>) -> Option<T> {
     slot.lock().unwrap().take()
 }
 
+fn format_mtime(secs: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(secs, 0).single() {
+        Some(t) if secs > 0 => t.format("%Y-%m-%d %H:%M").to_string(),
+        _ => "—".into(),
+    }
+}
+
+fn plural(n: u64, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Devices,
     Browse,
     Transfers,
     Settings,
+}
+
+/// Title row of a view, with optional right-aligned actions.
+fn header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_height(32.0);
+        ui.label(RichText::new(title).font(theme::semibold(18.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+    });
+    ui.add_space(4.0);
 }
 
 // ─────────────────────────── remote browser ───────────────────────────
@@ -141,13 +165,24 @@ impl RemoteBrowser {
         }
     }
 
-    fn breadcrumb(&mut self, ui: &mut egui::Ui, node: &Arc<Node>, device_name: &str) {
+    fn selected_bytes(&self) -> u64 {
+        match &self.listing {
+            Some(Ok(entries)) => entries
+                .iter()
+                .filter(|e| self.selected.contains(&self.join(&e.name)))
+                .map(|e| e.size)
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    fn breadcrumb(&mut self, ui: &mut Ui, node: &Arc<Node>, device_name: &str) {
         let mut go: Option<String> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             if ui
-                .add_enabled(!self.path.is_empty(), egui::Button::new(ic::ARROW_UP))
-                .on_hover_text("Up one level")
+                .add_enabled(!self.path.is_empty(), theme::ghost_icon(ic::ARROW_UP))
+                .on_hover_text("Up")
                 .clicked()
             {
                 go = Some(match self.path.rsplit_once('/') {
@@ -155,106 +190,164 @@ impl RemoteBrowser {
                     None => String::new(),
                 });
             }
-            if ui.link(format!("{} {device_name}", ic::DESKTOP)).clicked() {
+            if ui.add(theme::ghost(device_name)).clicked() {
                 go = Some(String::new());
             }
             let mut acc = String::new();
             for part in self.path.split('/').filter(|p| !p.is_empty()) {
-                ui.label(RichText::new(ic::CARET_RIGHT).weak());
+                ui.label(theme::icon(ic::CARET_RIGHT).color(TEXT_FAINT).small());
                 if !acc.is_empty() {
                     acc.push('/');
                 }
                 acc.push_str(part);
-                if ui.link(part).clicked() {
+                if ui.add(theme::ghost(part)).clicked() {
                     go = Some(acc.clone());
                 }
             }
-            if ui
-                .button(ic::ARROWS_CLOCKWISE)
-                .on_hover_text("Refresh")
-                .clicked()
-            {
-                go = Some(self.path.clone());
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme::ghost_icon(ic::ARROWS_CLOCKWISE))
+                    .on_hover_text("Refresh")
+                    .clicked()
+                {
+                    go = Some(self.path.clone());
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                }
+            });
         });
         if let Some(p) = go {
             self.cd(node, p);
         }
     }
 
-    /// Draws the listing. `dirs_only` hides files (destination picking);
-    /// `selectable` adds checkboxes (pulling).
-    fn list(&mut self, ui: &mut egui::Ui, node: &Arc<Node>, dirs_only: bool, selectable: bool) {
+    /// The listing as a table. `dirs_only` hides files (destination
+    /// picking); `selectable` adds checkboxes (pulling).
+    fn table(&mut self, ui: &mut Ui, node: &Arc<Node>, dirs_only: bool, selectable: bool) {
         self.poll();
+        const SIZE_W: f32 = 80.0;
+        const DATE_W: f32 = 130.0;
+        let show_meta = !dirs_only;
         let mut go: Option<String> = None;
-        match &self.listing {
-            None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading…");
+
+        // Column header.
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            if selectable {
+                ui.add_space(26.0);
+            }
+            ui.label(faint("NAME"));
+            if show_meta {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    ui.add_sized([DATE_W, 16.0], Label::new(faint("MODIFIED")));
+                    ui.add_sized([SIZE_W, 16.0], Label::new(faint("SIZE")));
                 });
             }
-            Some(Err(e)) => {
-                ui.colored_label(DANGER, format!("{} {e}", ic::WARNING));
+        });
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, BORDER),
+        );
+
+        let entries = match &self.listing {
+            None => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(dim("Loading"));
+                });
+                return;
             }
-            Some(Ok(entries)) => {
-                let at_root = self.path.is_empty();
-                let shown: Vec<DirEntry> = entries
-                    .iter()
-                    .filter(|e| e.is_dir || !dirs_only)
-                    .cloned()
-                    .collect();
-                if shown.is_empty() {
-                    ui.label(RichText::new("Empty folder").weak().italics());
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt(("remote_list", dirs_only))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for e in shown {
-                            let full = self.join(&e.name);
-                            ui.horizontal(|ui| {
-                                if selectable {
-                                    let mut on = self.selected.contains(&full);
-                                    if ui.checkbox(&mut on, "").changed() {
-                                        if on {
-                                            self.selected.insert(full.clone());
+            Some(Err(e)) => {
+                ui.add_space(8.0);
+                ui.colored_label(DANGER, e.as_str());
+                return;
+            }
+            Some(Ok(entries)) => entries
+                .iter()
+                .filter(|e| e.is_dir || !dirs_only)
+                .cloned()
+                .collect::<Vec<_>>(),
+        };
+        let at_root = self.path.is_empty();
+        if entries.is_empty() {
+            ui.add_space(8.0);
+            ui.label(dim("Empty"));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("remote_table", dirs_only))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for e in &entries {
+                    let full = self.join(&e.name);
+                    theme::row(ui, 30.0, |ui| {
+                        if selectable {
+                            let mut on = self.selected.contains(&full);
+                            if ui.checkbox(&mut on, "").changed() {
+                                if on {
+                                    self.selected.insert(full.clone());
+                                } else {
+                                    self.selected.remove(&full);
+                                }
+                            }
+                        }
+                        let (glyph, color) = if at_root {
+                            (ic::HARD_DRIVES, ACCENT)
+                        } else if e.is_dir {
+                            (ic::FOLDER_SIMPLE, ACCENT)
+                        } else {
+                            (ic::FILE, TEXT_FAINT)
+                        };
+                        ui.label(theme::icon(glyph).color(color));
+                        let meta_w = if show_meta {
+                            SIZE_W + DATE_W + 20.0
+                        } else {
+                            0.0
+                        };
+                        let name_w = (ui.available_width() - meta_w).max(40.0);
+                        ui.allocate_ui(egui::vec2(name_w, 28.0), |ui| {
+                            ui.set_min_width(name_w);
+                            let text = RichText::new(&e.name).color(TEXT);
+                            if e.is_dir {
+                                let r = ui
+                                    .add(Label::new(text).truncate().sense(Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if r.clicked() {
+                                    go = Some(full.clone());
+                                }
+                            } else {
+                                ui.add(Label::new(text).truncate());
+                            }
+                        });
+                        if show_meta {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_sized(
+                                        [DATE_W, 16.0],
+                                        Label::new(dim(if at_root {
+                                            String::new()
                                         } else {
-                                            self.selected.remove(&full);
-                                        }
-                                    }
-                                }
-                                let glyph = if at_root {
-                                    ic::HARD_DRIVES
-                                } else if e.is_dir {
-                                    ic::FOLDER
-                                } else {
-                                    ic::FILE
-                                };
-                                if e.is_dir {
-                                    if ui
-                                        .link(format!("{glyph}  {}", e.name))
-                                        .on_hover_text("Open")
-                                        .clicked()
-                                    {
-                                        go = Some(full.clone());
-                                    }
-                                } else {
-                                    ui.label(format!("{glyph}  {}", e.name));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !e.is_dir {
-                                            ui.label(RichText::new(human_bytes(e.size)).weak());
-                                        }
-                                    },
-                                );
-                            });
+                                            format_mtime(e.mtime)
+                                        })),
+                                    );
+                                    ui.add_sized(
+                                        [SIZE_W, 16.0],
+                                        Label::new(dim(if e.is_dir {
+                                            "—".to_string()
+                                        } else {
+                                            human_bytes(e.size)
+                                        })),
+                                    );
+                                },
+                            );
                         }
                     });
-            }
-        }
+                }
+            });
         if let Some(p) = go {
             self.cd(node, p);
         }
@@ -267,8 +360,8 @@ struct SendDialog {
     paths: Vec<PathBuf>,
     target: Option<Target>,
     manual_addr: String,
-    /// Remote destination directory, for paired targets. `None` lets the
-    /// receiver put it in its download folder.
+    /// Remote destination directory (paired targets). `None`: the
+    /// receiver's download folder.
     dest: Option<String>,
     browser: Option<RemoteBrowser>,
     delete: bool,
@@ -303,6 +396,7 @@ struct SettingsDraft {
     download_dir: String,
     accept_unpaired: bool,
     close_to_tray: bool,
+    transport: Preference,
     shares: Vec<Share>,
 }
 
@@ -315,6 +409,7 @@ impl SettingsDraft {
             download_dir: c.download_dir.display().to_string(),
             accept_unpaired: c.accept_unpaired,
             close_to_tray: c.close_to_tray,
+            transport: c.transport,
             shares: c.shares.clone(),
         }
     }
@@ -342,14 +437,73 @@ struct App {
     settings: SettingsDraft,
     toasts: Vec<Toast>,
     integration_installed: bool,
-    /// Per-prompt chosen destination for incoming offers.
-    offer_dest: std::collections::HashMap<u64, PathBuf>,
+    offer_dest: HashMap<u64, PathBuf>,
     seen_prompts: HashSet<u64>,
+    #[cfg(debug_assertions)]
+    snapshot: Option<dev::Snapshot>,
+}
+
+/// Dev-only: `FILESYNC_SNAPSHOT=out.png [FILESYNC_SNAPSHOT_DELAY=secs]
+/// [FILESYNC_TAB=devices|browse|transfers|settings]` renders the window to
+/// a PNG via egui's own framebuffer capture (no OS screen-recording
+/// permission needed), then quits. Used to review the UI while iterating.
+#[cfg(debug_assertions)]
+mod dev {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub struct Snapshot {
+        path: PathBuf,
+        at: Instant,
+        requested: bool,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Snapshot {
+        pub fn from_env() -> Option<Self> {
+            let path = PathBuf::from(std::env::var_os("FILESYNC_SNAPSHOT")?);
+            let delay: f32 = std::env::var("FILESYNC_SNAPSHOT_DELAY")
+                .ok()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(2.0);
+            Some(Snapshot {
+                path,
+                at: Instant::now() + Duration::from_secs_f32(delay),
+                requested: false,
+                done: Arc::new(AtomicBool::new(false)),
+            })
+        }
+
+        /// Returns true once the PNG is written and the app should quit.
+        pub fn tick(&mut self, ctx: &egui::Context) -> bool {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            if !self.requested && Instant::now() >= self.at {
+                self.requested = true;
+                let (path, done) = (self.path.clone(), self.done.clone());
+                let c = ctx.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(move |img| {
+                        let [w, h] = img.resolution();
+                        let bytes: Vec<u8> =
+                            img.pixels().iter().flat_map(|p| p.to_array()).collect();
+                        if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                            let _ = buf.save(&path);
+                        }
+                        done.store(true, Ordering::SeqCst);
+                        c.request_repaint();
+                    }),
+                ));
+            }
+            self.done.load(Ordering::SeqCst)
+        }
+    }
 }
 
 impl App {
     fn new(node: Arc<Node>, tray: Option<tray_icon::TrayIcon>) -> Self {
-        App {
+        let mut app = App {
             settings: SettingsDraft::from_node(&node),
             node,
             tab: Tab::Devices,
@@ -365,7 +519,18 @@ impl App {
             integration_installed: integration::is_installed(),
             offer_dest: Default::default(),
             seen_prompts: Default::default(),
+            #[cfg(debug_assertions)]
+            snapshot: dev::Snapshot::from_env(),
+        };
+        if cfg!(debug_assertions) {
+            app.tab = match std::env::var("FILESYNC_TAB").as_deref() {
+                Ok("browse") => Tab::Browse,
+                Ok("transfers") => Tab::Transfers,
+                Ok("settings") => Tab::Settings,
+                _ => app.tab,
+            };
         }
+        app
     }
 
     fn toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -377,8 +542,8 @@ impl App {
     }
 
     fn show_and_focus(ctx: &egui::Context) {
-        // Visible(true) undoes the X11/Windows/macOS hide; Minimized(false)
-        // undoes the Wayland fallback (where Visible is a no-op).
+        // Visible(true) undoes the hide; Minimized(false) undoes the
+        // Wayland fallback (where Visible is a no-op).
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -398,6 +563,12 @@ impl App {
                 d.target = target;
                 self.send = Some(d);
             }
+        }
+    }
+
+    fn pick_and_send(&mut self, target: Option<Target>) {
+        if let Some(files) = rfd::FileDialog::new().pick_files() {
+            self.open_send(files, target);
         }
     }
 
@@ -437,9 +608,7 @@ impl App {
                 tray::MENU_SHOW => Self::show_and_focus(ctx),
                 tray::MENU_SEND => {
                     Self::show_and_focus(ctx);
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        self.open_send(files, None);
-                    }
+                    self.pick_and_send(None);
                 }
                 tray::MENU_QUIT => {
                     self.force_quit = true;
@@ -502,13 +671,14 @@ impl App {
             .iter()
             .any(|t| !t.is_finished());
         // Tray events don't wake the event loop on their own: keep polling.
-        ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 250 }));
+        // Faster while transferring, for smooth progress and rates.
+        ctx.request_repaint_after(Duration::from_millis(if busy { 200 } else { 250 }));
     }
 
-    // ─────────────────────────────── views ───────────────────────────────
+    // ─────────────────────────────── chrome ───────────────────────────────
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
         let active = self
             .node
             .transfers
@@ -517,157 +687,144 @@ impl App {
             .iter()
             .filter(|t| !t.is_finished())
             .count();
+        let prompts = self.node.prompts.lock().unwrap().len();
         let items = [
-            (Tab::Devices, ic::DEVICES, "Devices".to_string()),
-            (Tab::Browse, ic::FOLDER_OPEN, "Browse".to_string()),
-            (
-                Tab::Transfers,
-                ic::ARROWS_DOWN_UP,
-                if active > 0 {
-                    format!("Transfers ({active})")
-                } else {
-                    "Transfers".to_string()
-                },
-            ),
-            (Tab::Settings, ic::GEAR_SIX, "Settings".to_string()),
+            (Tab::Devices, ic::DEVICES, "Devices", prompts),
+            (Tab::Browse, ic::FOLDER_OPEN, "Browse", 0),
+            (Tab::Transfers, ic::ARROWS_DOWN_UP, "Transfers", active),
+            (Tab::Settings, ic::GEAR_SIX, "Settings", 0),
         ];
-        for (tab, glyph, label) in items {
+        for (tab, glyph, label, badge) in items {
             let selected = self.tab == tab;
-            let text = RichText::new(format!("{glyph}   {label}")).size(15.0);
-            let btn = egui::Button::new(if selected { text.color(ACCENT) } else { text })
-                .fill(if selected {
-                    Color32::from_white_alpha(10)
+            let (_, resp) = theme::nav_item(ui, selected, |ui| {
+                ui.label(theme::icon(glyph).size(15.0).color(if selected {
+                    ACCENT
                 } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(ui.available_width(), 36.0));
-            if ui.add(btn).clicked() {
+                    TEXT_DIM
+                }));
+                ui.label(
+                    RichText::new(label)
+                        .font(theme::medium(13.0))
+                        .color(if selected { TEXT } else { TEXT_DIM }),
+                );
+                if badge > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(badge.to_string())
+                                .font(theme::medium(11.0))
+                                .color(ACCENT),
+                        );
+                    });
+                }
+            });
+            if resp.clicked() {
                 self.tab = tab;
             }
         }
+
+        // This device, at the bottom.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(12.0);
-            if ui
-                .add(
-                    theme::accent_button(format!("{}  Send files…", ic::PAPER_PLANE_TILT))
-                        .min_size(egui::vec2(ui.available_width(), 36.0)),
-                )
-                .clicked()
-                && let Some(files) = rfd::FileDialog::new().pick_files()
-            {
-                self.open_send(files, None);
-            }
-            ui.label(
-                RichText::new("or drop files anywhere on this window")
-                    .small()
-                    .weak(),
-            );
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(14.0);
+            let cfg = self.node.config.lock().unwrap();
+            let port = self.node.listen_port.lock().unwrap().unwrap_or(cfg.port);
+            let transport = match cfg.transport {
+                Preference::Auto => "QUIC, TCP",
+                Preference::Quic => "QUIC",
+                Preference::Tcp => "TCP",
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(faint(format!(":{port} · {transport}")));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(short_id(self.node.id()))
+                        .monospace()
+                        .small()
+                        .color(TEXT_FAINT),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                theme::status_dot(ui, OK);
+                ui.label(
+                    RichText::new(&cfg.name)
+                        .font(theme::medium(13.0))
+                        .color(TEXT),
+                );
+            });
         });
     }
 
-    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+    // ─────────────────────────────── devices ───────────────────────────────
+
+    fn devices_tab(&mut self, ui: &mut Ui) {
         let node = self.node.clone();
         let cfg = node.config.lock().unwrap().clone();
         let disc = node.discovered.lock().unwrap().clone();
-        let port = node.listen_port.lock().unwrap().unwrap_or(cfg.port);
 
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::DESKTOP_TOWER).size(28.0).color(ACCENT));
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&cfg.name).strong().size(17.0));
-                    ui.label(
-                        RichText::new(format!(
-                            "This device · ID {} · port {port}",
-                            short_id(node.id())
-                        ))
-                        .weak(),
-                    );
-                });
-            });
+        header(ui, "Devices", |ui| {
+            if ui
+                .add(theme::primary_icon(ic::PAPER_PLANE_TILT, "Send Files…"))
+                .clicked()
+            {
+                self.pick_and_send(None);
+            }
         });
-        ui.add_space(6.0);
 
         for (label, _) in &self.pairing {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!(
-                    "Pairing with {label}… confirm the code on both devices"
-                ));
+                ui.label(dim(format!("Pairing with {label}")));
             });
         }
 
-        ui.heading("Paired devices");
+        theme::section(ui, "Paired", Some(cfg.peers.len()));
         if cfg.peers.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No paired devices yet. Pair with a nearby device below, or connect by address.",
-                )
-                .weak(),
-            );
+            ui.label(dim("None"));
         }
         let mut unpair: Option<String> = None;
         for p in &cfg.peers {
             let online = disc.get(&p.id);
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic::LAPTOP).size(24.0));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&p.name).strong());
-                        let (dot, status) = match (online, &p.manual_addr) {
-                            (Some(d), _) => (OK, format!("Online · {}", d.addrs[0])),
-                            (None, Some(a)) => (WARN, format!("Not on this network · {a}")),
-                            (None, None) => (
-                                Color32::from_gray(120),
-                                match p.last_addrs.first() {
-                                    Some(a) => format!("Not seen · last at {a}"),
-                                    None => "Not seen".to_string(),
-                                },
-                            ),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(ic::CIRCLE).color(dot).small());
-                            ui.label(
-                                RichText::new(format!("{status} · {}", short_id(&p.id)))
-                                    .small()
-                                    .weak(),
-                            );
-                        });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button(ic::DOTS_THREE_VERTICAL, |ui| {
-                            if ui.button(format!("{}  Set address…", ic::GLOBE)).clicked() {
-                                self.edit_addr =
-                                    Some((p.id.clone(), p.manual_addr.clone().unwrap_or_default()));
-                            }
-                            if ui
-                                .button(
-                                    RichText::new(format!("{}  Unpair", ic::LINK_BREAK))
-                                        .color(DANGER),
-                                )
-                                .clicked()
-                            {
-                                unpair = Some(p.id.clone());
-                            }
-                        });
-                        if ui.button(format!("{}  Browse", ic::FOLDER_OPEN)).clicked() {
-                            self.browse =
-                                Some(RemoteBrowser::new(&node, p.id.clone(), String::new()));
-                            self.tab = Tab::Browse;
+            let (dot, place) = match (online, &p.manual_addr) {
+                (Some(d), _) => (OK, d.addrs[0].to_string()),
+                (None, Some(a)) => (WARN, a.clone()),
+                (None, None) => (
+                    TEXT_FAINT,
+                    p.last_addrs
+                        .first()
+                        .map(|a| format!("last seen at {a}"))
+                        .unwrap_or_else(|| "offline".into()),
+                ),
+            };
+            theme::row(ui, 50.0, |ui| {
+                theme::status_dot(ui, dot);
+                theme::two_line(
+                    ui,
+                    RichText::new(&p.name).font(theme::medium(14.0)).color(TEXT),
+                    faint(format!("{place} · {}", short_id(&p.id))),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button(theme::icon(ic::DOTS_THREE).color(TEXT_DIM), |ui| {
+                        if ui.button("Set Address…").clicked() {
+                            self.edit_addr =
+                                Some((p.id.clone(), p.manual_addr.clone().unwrap_or_default()));
+                            ui.close();
                         }
-                        if ui
-                            .add(theme::accent_button(format!(
-                                "{}  Send…",
-                                ic::PAPER_PLANE_TILT
-                            )))
-                            .clicked()
-                        {
-                            self.open_send(Vec::new(), Some(Target::Device(p.id.clone())));
+                        if ui.button(RichText::new("Unpair").color(DANGER)).clicked() {
+                            unpair = Some(p.id.clone());
+                            ui.close();
                         }
                     });
+                    if ui.button("Browse").clicked() {
+                        self.browse = Some(RemoteBrowser::new(&node, p.id.clone(), String::new()));
+                        self.tab = Tab::Browse;
+                    }
+                    if ui.button("Send…").clicked() {
+                        self.pick_and_send(Some(Target::Device(p.id.clone())));
+                    }
                 });
             });
         }
@@ -677,99 +834,91 @@ impl App {
             self.toast(format!("{e:#}"), false);
         }
 
-        ui.add_space(8.0);
-        ui.heading("Nearby");
         let nearby: Vec<_> = disc.values().filter(|d| !cfg.is_paired(&d.id)).collect();
+        theme::section(ui, "Nearby", Some(nearby.len()));
         if nearby.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(
-                    RichText::new("Looking for devices running FileSync on this network…").weak(),
-                );
+                ui.label(dim("Searching"));
             });
         }
         for d in nearby {
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic::DEVICES).size(24.0));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&d.name).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} · not paired",
-                                d.addrs[0],
-                                short_id(&d.id)
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(format!("{}  Pair", ic::LINK)).clicked() {
-                            self.start_pair(Target::Device(d.id.clone()));
-                        }
-                        if ui
-                            .button(format!("{}  Send…", ic::PAPER_PLANE_TILT))
-                            .clicked()
-                        {
-                            self.open_send(Vec::new(), Some(Target::Device(d.id.clone())));
-                        }
-                    });
+            theme::row(ui, 50.0, |ui| {
+                theme::status_dot(ui, TEXT_FAINT);
+                theme::two_line(
+                    ui,
+                    RichText::new(&d.name).font(theme::medium(14.0)).color(TEXT),
+                    faint(format!("{} · {}", d.addrs[0], short_id(&d.id))),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Pair").clicked() {
+                        self.start_pair(Target::Device(d.id.clone()));
+                    }
+                    if ui.button("Send…").clicked() {
+                        self.pick_and_send(Some(Target::Device(d.id.clone())));
+                    }
                 });
             });
         }
 
-        ui.add_space(8.0);
-        ui.heading("Connect by address");
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    "For devices on another network (VPN, remote server): host or IP, optionally :port.",
-                )
-                .weak(),
-            );
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.addr_input)
-                        .hint_text("e.g. 192.168.1.20 or nas.example.com:47821")
-                        .desired_width(320.0),
-                );
-                let has = !self.addr_input.trim().is_empty();
-                if ui
-                    .add_enabled(has, egui::Button::new(format!("{}  Pair", ic::LINK)))
-                    .clicked()
-                {
-                    self.start_pair(Target::Addr(self.addr_input.trim().to_string()));
-                }
-                if ui
-                    .add_enabled(has, egui::Button::new(format!("{}  Send…", ic::PAPER_PLANE_TILT)))
-                    .clicked()
-                {
-                    self.open_send(Vec::new(), Some(Target::Addr(self.addr_input.trim().to_string())));
-                }
-            });
+        theme::section(ui, "Other networks", None);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.addr_input)
+                    .hint_text("host or host:port")
+                    .desired_width(260.0),
+            )
+            .on_hover_text("Devices not on this network: VPN peers, servers, the internet");
+            let addr = self.addr_input.trim().to_string();
+            let has = !addr.is_empty();
+            if ui.add_enabled(has, egui::Button::new("Pair")).clicked() {
+                self.start_pair(Target::Addr(addr.clone()));
+            }
+            if ui.add_enabled(has, egui::Button::new("Send…")).clicked() {
+                self.pick_and_send(Some(Target::Addr(addr)));
+            }
         });
     }
 
-    fn browse_tab(&mut self, ui: &mut egui::Ui) {
+    // ─────────────────────────────── browse ───────────────────────────────
+
+    fn browse_tab(&mut self, ui: &mut Ui) {
         let node = self.node.clone();
         let cfg = node.config.lock().unwrap().clone();
-        if cfg.peers.is_empty() {
-            ui.label("Pair with a device first to browse its shared folders.");
-            return;
+        if self.browse.is_none() {
+            // Open the first paired device, preferring one that's online.
+            let disc = node.discovered.lock().unwrap();
+            let pick = cfg
+                .peers
+                .iter()
+                .find(|p| disc.contains_key(&p.id))
+                .or(cfg.peers.first())
+                .map(|p| p.id.clone());
+            drop(disc);
+            if let Some(id) = pick {
+                // Dev-only: FILESYNC_BROWSE_PATH opens a folder (UI snapshots).
+                let path = if cfg!(debug_assertions) {
+                    std::env::var("FILESYNC_BROWSE_PATH").unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.browse = Some(RemoteBrowser::new(&node, id, path));
+            }
         }
         let current = self.browse.as_ref().map(|b| b.peer_id.clone());
         let current_name = current
             .as_ref()
             .and_then(|id| cfg.peer(id))
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Choose a device".into());
-        ui.horizontal(|ui| {
-            ui.label("Device:");
+            .map(|p| p.name.clone());
+
+        header(ui, "Browse", |ui| {
             egui::ComboBox::from_id_salt("browse_device")
-                .selected_text(&current_name)
+                .selected_text(
+                    current_name
+                        .clone()
+                        .unwrap_or_else(|| "Select device".into()),
+                )
+                .width(180.0)
                 .show_ui(ui, |ui| {
                     for p in &cfg.peers {
                         let sel = current.as_deref() == Some(&p.id);
@@ -780,38 +929,54 @@ impl App {
                     }
                 });
         });
+        if cfg.peers.is_empty() {
+            ui.label(dim("No paired devices"));
+            return;
+        }
         let Some(b) = self.browse.as_mut() else {
-            ui.label(RichText::new("Pick a device to see the folders it shares.").weak());
+            ui.label(dim("Select a device"));
             return;
         };
-        ui.separator();
-        b.breadcrumb(ui, &node, &current_name);
-        ui.add_space(4.0);
+        b.breadcrumb(ui, &node, current_name.as_deref().unwrap_or("Device"));
 
         let selected: Vec<String> = b.selected.iter().cloned().collect();
+        let selected_bytes = b.selected_bytes();
         let peer_id = b.peer_id.clone();
         let mut start: Option<PathBuf> = None;
         egui::Panel::bottom("browse_actions")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 10)))
             .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} selected", selected.len()));
-                    ui.checkbox(
-                        &mut self.browse_delete,
-                        "Mirror (delete local files not on remote)",
-                    )
-                    .on_hover_text("Like rsync --delete, scoped to the downloaded folders");
+                    let n = selected.len() as u64;
+                    ui.label(dim(if n == 0 {
+                        "Nothing selected".to_string()
+                    } else if selected_bytes > 0 {
+                        format!(
+                            "{} selected · {}+",
+                            plural(n, "item"),
+                            human_bytes(selected_bytes)
+                        )
+                    } else {
+                        format!("{} selected", plural(n, "item"))
+                    }));
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut self.browse_delete, "Mirror")
+                        .on_hover_text(
+                            "Delete local files that no longer exist on the remote \
+                             (rsync --delete), within the downloaded folders",
+                        );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let any = !selected.is_empty();
+                        let any = n > 0;
                         if ui
-                            .add_enabled(
-                                any,
-                                theme::accent_button(format!(
-                                    "{}  Download to…",
-                                    ic::DOWNLOAD_SIMPLE
-                                )),
-                            )
+                            .add_enabled(any, theme::primary("Download"))
+                            .on_hover_text(cfg.download_dir.display().to_string())
+                            .clicked()
+                        {
+                            start = Some(cfg.download_dir.clone());
+                        }
+                        if ui
+                            .add_enabled(any, egui::Button::new("Download To…"))
                             .clicked()
                             && let Some(dir) = rfd::FileDialog::new()
                                 .set_directory(&cfg.download_dir)
@@ -819,20 +984,10 @@ impl App {
                         {
                             start = Some(dir);
                         }
-                        if ui
-                            .add_enabled(
-                                any,
-                                egui::Button::new(format!("{}  To Downloads", ic::DOWNLOAD_SIMPLE)),
-                            )
-                            .on_hover_text(cfg.download_dir.display().to_string())
-                            .clicked()
-                        {
-                            start = Some(cfg.download_dir.clone());
-                        }
                     });
                 });
             });
-        b.list(ui, &node, false, true);
+        b.table(ui, &node, false, true);
         if let Some(dest) = start {
             node.start_pull(peer_id, selected, dest, self.browse_delete);
             if let Some(b) = self.browse.as_mut() {
@@ -842,7 +997,9 @@ impl App {
         }
     }
 
-    fn transfers_tab(&mut self, ui: &mut egui::Ui) {
+    // ────────────────────────────── transfers ──────────────────────────────
+
+    fn transfers_tab(&mut self, ui: &mut Ui) {
         let transfers: Vec<_> = self
             .node
             .transfers
@@ -852,184 +1009,251 @@ impl App {
             .rev()
             .cloned()
             .collect();
-        ui.horizontal(|ui| {
-            ui.heading("Transfers");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(format!("{}  Clear finished", ic::BROOM))
-                    .clicked()
-                {
-                    self.node
-                        .transfers
-                        .lock()
-                        .unwrap()
-                        .retain(|t| !t.is_finished());
-                }
-            });
+        header(ui, "Transfers", |ui| {
+            if ui
+                .add_enabled(
+                    transfers.iter().any(|t| t.is_finished()),
+                    egui::Button::new("Clear Finished"),
+                )
+                .clicked()
+            {
+                self.node
+                    .transfers
+                    .lock()
+                    .unwrap()
+                    .retain(|t| !t.is_finished());
+            }
         });
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if transfers.is_empty() {
-                    ui.label(
-                        RichText::new("Nothing yet. Drop files on the window to send them.").weak(),
-                    );
+                    ui.add_space(6.0);
+                    ui.label(dim("No transfers"));
                 }
                 for t in transfers {
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let state = t.state();
-                        ui.horizontal(|ui| {
-                            let (glyph, verb) = match t.direction {
-                                Direction::Outgoing => (ic::ARROW_UP_RIGHT, "to"),
-                                Direction::Incoming => (ic::ARROW_DOWN_LEFT, "from"),
+                    let state = t.state();
+                    let p = &t.progress;
+                    let kind = t
+                        .transport
+                        .lock()
+                        .unwrap()
+                        .map(|k| format!(" · {k}"))
+                        .unwrap_or_default();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (glyph, verb) = match t.direction {
+                            Direction::Outgoing => (ic::ARROW_UP_RIGHT, "to"),
+                            Direction::Incoming => (ic::ARROW_DOWN_LEFT, "from"),
+                        };
+                        ui.label(theme::icon(glyph).size(15.0).color(TEXT_DIM));
+                        ui.label(
+                            RichText::new(&t.label)
+                                .font(theme::medium(14.0))
+                                .color(TEXT),
+                        );
+                        ui.label(dim(format!("{verb} {}", t.peer)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !t.is_finished()
+                                && ui
+                                    .add(theme::ghost_icon(ic::X))
+                                    .on_hover_text("Cancel")
+                                    .clicked()
+                            {
+                                p.cancelled.store(true, Relaxed);
+                            }
+                            let (text, color) = match &state {
+                                TransferState::Waiting(_) => ("Waiting".to_string(), TEXT_DIM),
+                                TransferState::Running => {
+                                    (format!("{:.0}%", p.fraction() * 100.0), TEXT)
+                                }
+                                TransferState::Done(s) if s.files_failed > 0 => {
+                                    (format!("{} failed", s.files_failed), WARN)
+                                }
+                                TransferState::Done(_) => ("Done".to_string(), OK),
+                                TransferState::Failed(_) => ("Stopped".to_string(), DANGER),
                             };
-                            ui.label(RichText::new(glyph).size(20.0).color(ACCENT));
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&t.label).strong());
-                                ui.label(
-                                    RichText::new(format!("{verb} {}", t.peer)).weak().small(),
+                            ui.label(RichText::new(text).font(theme::medium(13.0)).color(color));
+                        });
+                    });
+                    match &state {
+                        TransferState::Waiting(msg) => {
+                            theme::progress_bar(ui, 0.0, ACCENT);
+                            ui.label(faint(msg));
+                        }
+                        TransferState::Running => {
+                            theme::progress_bar(ui, p.fraction(), ACCENT);
+                            let mut detail = format!(
+                                "{} of {}",
+                                human_bytes(p.done_bytes.load(Relaxed)),
+                                human_bytes(p.total_bytes.load(Relaxed))
+                            );
+                            if let Some(r) = p.rate() {
+                                detail += &format!(" · {}", human_rate(r));
+                            }
+                            if let Some(eta) = p.eta() {
+                                detail += &format!(" · {} left", human_duration(eta));
+                            }
+                            detail += &format!(
+                                " · {}/{} files{kind}",
+                                p.done_files.load(Relaxed),
+                                p.total_files.load(Relaxed)
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(faint(detail));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            Label::new(faint(p.current.lock().unwrap().clone()))
+                                                .truncate(),
+                                        );
+                                    },
                                 );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if !t.is_finished()
-                                        && ui.button(format!("{}  Cancel", ic::X)).clicked()
-                                    {
-                                        t.progress.cancelled.store(true, Relaxed);
-                                    }
-                                },
-                            );
-                        });
-                        let p = &t.progress;
-                        match state {
-                            TransferState::Waiting(msg) => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(msg);
-                                });
-                            }
-                            TransferState::Running => {
-                                ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}/{} files · {} of {} · {}",
-                                        p.done_files.load(Relaxed),
-                                        p.total_files.load(Relaxed),
-                                        human_bytes(p.done_bytes.load(Relaxed)),
-                                        human_bytes(p.total_bytes.load(Relaxed)),
-                                        p.current.lock().unwrap()
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                            TransferState::Done(s) => {
-                                let secs = t.started.elapsed().as_secs_f32();
-                                let mut msg = format!(
-                                    "{} Done · {} of {} files updated · {} transferred in {:.1}s",
-                                    ic::CHECK_CIRCLE,
-                                    s.files_transferred,
-                                    s.files_total,
-                                    human_bytes(s.bytes_sent),
-                                    secs
-                                );
-                                if s.deleted > 0 {
-                                    msg += &format!(" · {} deleted", s.deleted);
-                                }
-                                let color = if s.files_failed > 0 {
-                                    msg += &format!(" · {} failed", s.files_failed);
-                                    WARN
-                                } else {
-                                    OK
-                                };
-                                ui.colored_label(color, msg);
-                            }
-                            TransferState::Failed(e) => {
-                                ui.colored_label(DANGER, format!("{} {e}", ic::WARNING_CIRCLE));
-                            }
                         }
-                    });
-                }
-                ui.add_space(10.0);
-                egui::CollapsingHeader::new("Activity log").show(ui, |ui| {
-                    for line in self.node.log.lock().unwrap().iter().rev() {
-                        ui.label(RichText::new(line).small().monospace());
+                        TransferState::Done(s) => {
+                            theme::progress_bar(
+                                ui,
+                                1.0,
+                                if s.files_failed > 0 { WARN } else { OK },
+                            );
+                            let mut detail = format!(
+                                "{} of {} updated · {} transferred",
+                                s.files_transferred,
+                                plural(s.files_total, "file"),
+                                human_bytes(s.bytes_sent)
+                            );
+                            if let Some(el) = p.elapsed() {
+                                detail += &format!(" in {}", human_duration(el));
+                            }
+                            if let Some(avg) = p.average_rate()
+                                && s.bytes_logical > 0
+                            {
+                                detail += &format!(" · avg {}", human_rate(avg));
+                            }
+                            if s.deleted > 0 {
+                                detail += &format!(" · {} deleted", s.deleted);
+                            }
+                            detail += &kind;
+                            ui.label(faint(detail));
+                        }
+                        TransferState::Failed(e) => {
+                            theme::progress_bar(ui, p.fraction(), DANGER);
+                            ui.label(RichText::new(e).small().color(DANGER));
+                        }
                     }
-                });
+                    ui.add_space(6.0);
+                    ui.separator();
+                }
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(RichText::new("Activity").color(TEXT_DIM)).show(
+                    ui,
+                    |ui| {
+                        for line in self.node.log.lock().unwrap().iter().rev() {
+                            ui.label(RichText::new(line).small().monospace().color(TEXT_DIM));
+                        }
+                    },
+                );
             });
     }
 
-    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+    // ────────────────────────────── settings ──────────────────────────────
+
+    fn settings_tab(&mut self, ui: &mut Ui) {
         let node = self.node.clone();
+        header(ui, "Settings", |ui| {
+            if ui.add(theme::primary("Save")).clicked() {
+                match self.save_settings() {
+                    Ok(()) => self.toast("Saved", true),
+                    Err(e) => self.toast(format!("{e:#}"), false),
+                }
+            }
+            if ui.button("Revert").clicked() {
+                self.settings = SettingsDraft::from_node(&node);
+            }
+        });
+        let mut integration_action: Option<bool> = None;
+        let installed = self.integration_installed;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("This device");
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label("Device name");
-                        ui.text_edit_singleline(&mut self.settings.name);
-                        ui.end_row();
-                        ui.label("Port");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.port).desired_width(80.0),
-                        )
-                        .on_hover_text("Takes effect after restarting FileSync");
-                        ui.end_row();
-                        ui.label("Download folder");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.download_dir)
-                                    .desired_width(320.0),
-                            );
-                            if ui.button(ic::FOLDER).clicked()
-                                && let Some(d) = rfd::FileDialog::new().pick_folder()
-                            {
-                                self.settings.download_dir = d.display().to_string();
+                let field = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(150.0, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(150.0);
+                                ui.label(dim(label));
+                            },
+                        );
+                        add(ui);
+                    });
+                };
+
+                let s = &mut self.settings;
+                theme::section(ui, "General", None);
+                field(ui, "Device name", &mut |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(260.0));
+                });
+                field(ui, "Download folder", &mut |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.download_dir).desired_width(320.0));
+                    if ui.button("Choose…").clicked()
+                        && let Some(d) = rfd::FileDialog::new().pick_folder()
+                    {
+                        s.download_dir = d.display().to_string();
+                    }
+                });
+                field(ui, "Unpaired devices", &mut |ui| {
+                    ui.checkbox(&mut s.accept_unpaired, "Allow offers (asks each time)");
+                });
+                field(ui, "Window", &mut |ui| {
+                    ui.checkbox(&mut s.close_to_tray, "Keep running in the tray when closed");
+                });
+
+                theme::section(ui, "Network", None);
+                field(ui, "Port", &mut |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.port).desired_width(70.0))
+                        .on_hover_text("TCP and UDP. Applies after restart.");
+                });
+                field(ui, "Transport", &mut |ui| {
+                    egui::ComboBox::from_id_salt("transport")
+                        .selected_text(transport_label(s.transport))
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for p in [Preference::Auto, Preference::Quic, Preference::Tcp] {
+                                ui.selectable_value(&mut s.transport, p, transport_label(p));
                             }
                         });
-                        ui.end_row();
-                    });
-                ui.checkbox(
-                    &mut self.settings.accept_unpaired,
-                    "Allow unpaired devices to offer files (each offer asks you first)",
-                );
-                ui.checkbox(
-                    &mut self.settings.close_to_tray,
-                    "Keep running in the tray when the window is closed",
-                );
+                });
 
-                ui.add_space(10.0);
-                ui.heading("Shared folders");
-                ui.label(
-                RichText::new(
-                    "Paired devices can browse and pull from these, and push into writable ones.",
-                )
-                .weak(),
-            );
+                theme::section(ui, "Shared folders", Some(s.shares.len()));
                 let mut remove = None;
-                egui::Grid::new("shares_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        for (i, s) in self.settings.shares.iter_mut().enumerate() {
-                            ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(120.0));
-                            ui.label(RichText::new(s.path.display().to_string()).monospace());
-                            ui.checkbox(&mut s.writable, "Writable");
-                            if ui.button(ic::TRASH).on_hover_text("Stop sharing").clicked() {
+                for (i, sh) in s.shares.iter_mut().enumerate() {
+                    theme::row(ui, 36.0, |ui| {
+                        ui.label(theme::icon(ic::FOLDER_SIMPLE).color(ACCENT));
+                        ui.add(egui::TextEdit::singleline(&mut sh.name).desired_width(120.0));
+                        ui.add(
+                            Label::new(dim(sh.path.display().to_string()).monospace()).truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::ghost_icon(ic::TRASH))
+                                .on_hover_text("Remove")
+                                .clicked()
+                            {
                                 remove = Some(i);
                             }
-                            ui.end_row();
-                        }
+                            ui.checkbox(&mut sh.writable, "Writable");
+                        });
                     });
-                if let Some(i) = remove {
-                    self.settings.shares.remove(i);
                 }
-                if ui.button(format!("{}  Add folder…", ic::PLUS)).clicked()
+                if let Some(i) = remove {
+                    s.shares.remove(i);
+                }
+                ui.add_space(4.0);
+                if ui.button("Add Folder…").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
                     let base = dir
@@ -1038,72 +1262,63 @@ impl App {
                         .unwrap_or_else(|| "Share".into());
                     let mut name = base.clone();
                     let mut n = 2;
-                    while self.settings.shares.iter().any(|s| s.name == name) {
+                    while s.shares.iter().any(|x| x.name == name) {
                         name = format!("{base} {n}");
                         n += 1;
                     }
-                    self.settings.shares.push(Share {
+                    s.shares.push(Share {
                         name,
                         path: dir,
                         writable: true,
                     });
                 }
 
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(theme::accent_button(format!("{}  Save", ic::FLOPPY_DISK)))
-                        .clicked()
-                    {
-                        match self.save_settings() {
-                            Ok(()) => self.toast("Settings saved", true),
-                            Err(e) => self.toast(format!("{e:#}"), false),
-                        }
-                    }
-                    if ui.button("Revert").clicked() {
-                        self.settings = SettingsDraft::from_node(&node);
-                    }
-                });
-
-                ui.add_space(14.0);
-                ui.heading("Context menu");
-                ui.label(
-                    RichText::new(format!(
-                        "Adds \"{}\" to your file manager's right-click menu.",
-                        integration::MENU_LABEL
-                    ))
-                    .weak(),
-                );
-                ui.horizontal(|ui| {
-                    if self.integration_installed {
-                        ui.colored_label(OK, format!("{} Installed", ic::CHECK));
+                theme::section(ui, "Integration", None);
+                let label = if cfg!(target_os = "macos") {
+                    "Finder Quick Action"
+                } else if cfg!(windows) {
+                    "Explorer menu"
+                } else {
+                    "File manager menu"
+                };
+                field(ui, label, &mut |ui| {
+                    if installed {
+                        ui.label(RichText::new("Installed").color(OK));
                         if ui.button("Remove").clicked() {
-                            let r = integration::uninstall();
-                            self.integration_installed = integration::is_installed();
-                            match r {
-                                Ok(m) => self.toast(m, true),
-                                Err(e) => self.toast(format!("{e:#}"), false),
-                            }
+                            integration_action = Some(false);
                         }
-                    } else if ui.button(format!("{}  Install", ic::PLUS)).clicked() {
-                        let r = integration::install();
-                        self.integration_installed = integration::is_installed();
-                        match r {
-                            Ok(m) => self.toast(m, true),
-                            Err(e) => self.toast(format!("{e:#}"), false),
-                        }
+                    } else if ui.button("Install").clicked() {
+                        integration_action = Some(true);
                     }
                 });
 
-                ui.add_space(14.0);
-                ui.heading("Identity");
-                ui.label(RichText::new(node.id()).monospace().small());
-                ui.label(
-                    RichText::new(format!("Config: {}", node.home.display()))
-                        .weak()
-                        .small(),
-                );
+                theme::section(ui, "About", None);
+                field(ui, "Device ID", &mut |ui| {
+                    ui.label(RichText::new(node.id()).monospace().small().color(TEXT_DIM));
+                });
+                field(ui, "Configuration", &mut |ui| {
+                    ui.label(
+                        RichText::new(node.home.display().to_string())
+                            .small()
+                            .color(TEXT_DIM),
+                    );
+                });
+                field(ui, "Version", &mut |ui| {
+                    ui.label(dim(env!("CARGO_PKG_VERSION")));
+                });
             });
+        if let Some(install) = integration_action {
+            let r = if install {
+                integration::install()
+            } else {
+                integration::uninstall()
+            };
+            self.integration_installed = integration::is_installed();
+            match r {
+                Ok(m) => self.toast(m, true),
+                Err(e) => self.toast(format!("{e:#}"), false),
+            }
+        }
     }
 
     fn save_settings(&mut self) -> anyhow::Result<()> {
@@ -1112,14 +1327,14 @@ impl App {
             .port
             .trim()
             .parse()
-            .map_err(|_| anyhow::anyhow!("invalid port"))?;
+            .map_err(|_| anyhow::anyhow!("Invalid port"))?;
         if s.name.trim().is_empty() {
-            anyhow::bail!("device name can't be empty");
+            anyhow::bail!("Device name can't be empty");
         }
         let mut names = HashSet::new();
         for sh in &s.shares {
             if sh.name.is_empty() || sh.name.contains('/') || !names.insert(sh.name.clone()) {
-                anyhow::bail!("share names must be unique, non-empty and contain no '/'");
+                anyhow::bail!("Share names must be unique and can't contain '/'");
             }
         }
         let old_name = {
@@ -1130,6 +1345,7 @@ impl App {
             c.download_dir = PathBuf::from(s.download_dir.trim());
             c.accept_unpaired = s.accept_unpaired;
             c.close_to_tray = s.close_to_tray;
+            c.transport = s.transport;
             c.shares = s.shares.clone();
             old
         };
@@ -1153,93 +1369,118 @@ impl App {
         let disc = node.discovered.lock().unwrap().clone();
 
         let resp = egui::Modal::new(Id::unique("send_modal")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading(format!("{}  Send", ic::PAPER_PLANE_TILT));
-            ui.add_space(4.0);
+            ui.set_width(540.0);
+            ui.label(
+                RichText::new("Send")
+                    .font(theme::semibold(17.0))
+                    .color(TEXT),
+            );
 
-            // What
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let total = d.paths.len();
-                ui.label(RichText::new(format!("{total} item{}", if total == 1 { "" } else { "s" })).strong());
-                let mut remove = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("send_items")
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        for (i, p) in d.paths.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let glyph = if p.is_dir() { ic::FOLDER } else { ic::FILE };
-                                ui.label(format!(
-                                    "{glyph}  {}",
-                                    p.file_name().unwrap_or_default().to_string_lossy()
-                                ))
-                                .on_hover_text(p.display().to_string());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button(ic::X).clicked() {
+            // Items
+            theme::section(ui, "Items", Some(d.paths.len()));
+            let mut remove = None;
+            egui::ScrollArea::vertical()
+                .id_salt("send_items")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (i, p) in d.paths.iter().enumerate() {
+                        theme::row(ui, 28.0, |ui| {
+                            let (glyph, color) = if p.is_dir() {
+                                (ic::FOLDER_SIMPLE, ACCENT)
+                            } else {
+                                (ic::FILE, TEXT_FAINT)
+                            };
+                            ui.label(theme::icon(glyph).color(color));
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        p.file_name().unwrap_or_default().to_string_lossy(),
+                                    )
+                                    .color(TEXT),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(p.display().to_string());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(theme::ghost_icon(ic::X)).clicked() {
                                         remove = Some(i);
                                     }
-                                });
-                            });
-                        }
-                    });
-                if let Some(i) = remove {
-                    d.paths.remove(i);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button(format!("{}  Add files…", ic::FILE_PLUS)).clicked()
-                        && let Some(f) = rfd::FileDialog::new().pick_files()
-                    {
-                        d.add(f);
-                    }
-                    if ui.button(format!("{}  Add folder…", ic::FOLDER_PLUS)).clicked()
-                        && let Some(f) = rfd::FileDialog::new().pick_folders()
-                    {
-                        d.add(f);
+                                },
+                            );
+                        });
                     }
                 });
+            if let Some(i) = remove {
+                d.paths.remove(i);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add Files…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().pick_files()
+                {
+                    d.add(f);
+                }
+                if ui.button("Add Folders…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().pick_folders()
+                {
+                    d.add(f);
+                }
             });
 
-            // To whom
-            ui.add_space(4.0);
-            ui.label(RichText::new("To").strong());
+            // Recipient
+            theme::section(ui, "To", None);
+            let mut options: Vec<(Target, String, String, bool)> = Vec::new();
+            for p in &cfg.peers {
+                let online = disc.get(&p.id).map(|d| d.addrs[0].to_string());
+                options.push((
+                    Target::Device(p.id.clone()),
+                    p.name.clone(),
+                    online.unwrap_or_else(|| "offline".into()),
+                    true,
+                ));
+            }
+            for dv in disc.values().filter(|dv| !cfg.is_paired(&dv.id)) {
+                options.push((
+                    Target::Device(dv.id.clone()),
+                    dv.name.clone(),
+                    format!("{} · not paired", dv.addrs[0]),
+                    false,
+                ));
+            }
+            if let Some(t @ Target::Addr(a)) = &d.target
+                && !options.iter().any(|o| &o.0 == t)
+            {
+                options.push((t.clone(), a.clone(), "address".into(), false));
+            }
             egui::ScrollArea::vertical()
                 .id_salt("send_targets")
-                .max_height(170.0)
+                .max_height(160.0)
                 .show(ui, |ui| {
-                    let mut options: Vec<(Target, String, String, bool)> = Vec::new();
-                    for p in &cfg.peers {
-                        let online = disc.contains_key(&p.id);
-                        options.push((
-                            Target::Device(p.id.clone()),
-                            p.name.clone(),
-                            if online { "paired · online".into() } else { "paired".into() },
-                            true,
-                        ));
-                    }
-                    for dv in disc.values().filter(|dv| !cfg.is_paired(&dv.id)) {
-                        options.push((
-                            Target::Device(dv.id.clone()),
-                            dv.name.clone(),
-                            "nearby · not paired".into(),
-                            false,
-                        ));
-                    }
-                    if let Some(t @ Target::Addr(a)) = &d.target
-                        && !options.iter().any(|o| &o.0 == t)
-                    {
-                        options.push((t.clone(), a.clone(), "address".into(), false));
+                    if options.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(dim("Searching"));
+                        });
                     }
                     for (t, name, sub, paired) in options {
                         let sel = d.target.as_ref() == Some(&t);
-                        let glyph = if paired { ic::LAPTOP } else { ic::DEVICES };
-                        let text = format!("{glyph}  {name}    ");
-                        let r = ui.horizontal(|ui| {
-                            let r = ui.selectable_label(sel, text);
-                            ui.label(RichText::new(sub).small().weak());
-                            r
+                        let online = match &t {
+                            Target::Device(id) => disc.contains_key(id),
+                            Target::Addr(_) => false,
+                        };
+                        let (_, r) = theme::row_ex(ui, 34.0, sel, true, |ui| {
+                            theme::status_dot(ui, if online && paired { OK } else { TEXT_FAINT });
+                            ui.label(RichText::new(&name).font(theme::medium(13.5)).color(TEXT));
+                            ui.label(faint(sub));
+                            if sel {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| ui.label(theme::icon(ic::CHECK).color(ACCENT)),
+                                );
+                            }
                         });
-                        if r.inner.clicked() && !sel {
+                        if r.clicked() && !sel {
                             d.target = Some(t);
                             d.dest = None;
                             d.browser = None;
@@ -1250,11 +1491,11 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut d.manual_addr)
-                        .hint_text("other device: host[:port]")
-                        .desired_width(260.0),
+                        .hint_text("host or host:port")
+                        .desired_width(220.0),
                 );
                 if ui
-                    .add_enabled(!d.manual_addr.trim().is_empty(), egui::Button::new("Use address"))
+                    .add_enabled(!d.manual_addr.trim().is_empty(), egui::Button::new("Use"))
                     .clicked()
                 {
                     d.target = Some(Target::Addr(d.manual_addr.trim().to_string()));
@@ -1263,84 +1504,93 @@ impl App {
                 }
             });
 
-            // Where
+            // Destination
             let paired_target = match &d.target {
                 Some(Target::Device(id)) if cfg.is_paired(id) => Some(id.clone()),
                 _ => None,
             };
-            ui.add_space(4.0);
             match (&d.target, &paired_target) {
                 (None, _) => {}
                 (Some(_), None) => {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  Not paired: the receiver will be asked to accept, and chooses where the files go.",
-                            ic::INFO
-                        ))
-                        .weak(),
-                    );
+                    theme::section(ui, "Destination", None);
+                    ui.label(dim("Chosen by the recipient when they accept"));
                 }
                 (Some(_), Some(id)) => {
+                    theme::section(ui, "Destination", None);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Destination").strong());
-                        ui.label(match &d.dest {
-                            Some(p) => format!("{}  {p}", ic::FOLDER),
-                            None => "Their download folder".to_string(),
-                        });
+                        ui.label(theme::icon(ic::FOLDER_SIMPLE).color(ACCENT));
+                        ui.label(
+                            RichText::new(match &d.dest {
+                                Some(p) => p.clone(),
+                                None => "Downloads".to_string(),
+                            })
+                            .color(TEXT),
+                        );
+                        if d.dest.is_none() {
+                            ui.label(faint("default"));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if d.dest.is_some() && ui.button("Use default").clicked() {
-                                d.dest = None;
-                                d.browser = None;
-                                d.delete = false;
+                            if d.browser.is_none() && ui.button("Choose…").clicked() {
+                                d.browser =
+                                    Some(RemoteBrowser::new(&node, id.clone(), String::new()));
                             }
-                            if d.browser.is_none() && ui.button(format!("{}  Choose…", ic::FOLDER_OPEN)).clicked() {
-                                d.browser = Some(RemoteBrowser::new(&node, id.clone(), String::new()));
+                            if d.dest.is_some() && ui.add(theme::ghost("Reset")).clicked() {
+                                d.dest = None;
+                                d.delete = false;
                             }
                         });
                     });
                     let name = node.device_name(id).unwrap_or_default();
                     let mut close_browser = false;
                     if let Some(b) = d.browser.as_mut() {
-                        theme::card().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            b.breadcrumb(ui, &node, &name);
-                            ui.allocate_ui(egui::vec2(ui.available_width(), 160.0), |ui| {
-                                b.list(ui, &node, true, false);
+                        egui::Frame::NONE
+                            .fill(SURFACE)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                b.breadcrumb(ui, &node, &name);
+                                ui.allocate_ui(egui::vec2(ui.available_width(), 170.0), |ui| {
+                                    b.table(ui, &node, true, false);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !b.path.is_empty(),
+                                                    theme::primary("Use This Folder"),
+                                                )
+                                                .clicked()
+                                            {
+                                                d.dest = Some(b.path.clone());
+                                                close_browser = true;
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                close_browser = true;
+                                            }
+                                        },
+                                    );
+                                });
                             });
-                            ui.horizontal(|ui| {
-                                let can = !b.path.is_empty();
-                                if ui
-                                    .add_enabled(can, theme::accent_button(format!("{}  Send here", ic::CHECK)))
-                                    .on_disabled_hover_text("Open one of the shared folders first")
-                                    .clicked()
-                                {
-                                    d.dest = Some(b.path.clone());
-                                    close_browser = true;
-                                }
-                                if ui.button("Close").clicked() {
-                                    close_browser = true;
-                                }
-                            });
-                        });
                     }
                     if close_browser {
                         d.browser = None;
                     }
                     if d.dest.is_some() {
-                        ui.checkbox(&mut d.delete, "Mirror: delete files at the destination that aren't in the source")
-                            .on_hover_text("rsync --delete, limited to the folders being sent");
+                        ui.checkbox(&mut d.delete, "Mirror").on_hover_text(
+                            "Delete files at the destination that aren't in the source \
+                             (rsync --delete), within the folders being sent",
+                        );
                     }
                 }
             }
 
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ready = d.target.is_some() && !d.paths.is_empty();
-                    if ui
-                        .add_enabled(ready, theme::accent_button(format!("{}  Send", ic::PAPER_PLANE_TILT)))
-                        .clicked()
-                    {
+                    if ui.add_enabled(ready, theme::primary("Send")).clicked() {
                         go = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1368,52 +1618,35 @@ impl App {
         };
         let mut answer: Option<Answer> = None;
         egui::Modal::new(Id::unique(("prompt", prompt.id))).show(ctx, |ui| {
-            ui.set_width(460.0);
-            let code_ui = |ui: &mut egui::Ui, code: &str| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(code).size(34.0).strong().monospace().color(ACCENT));
-                    ui.add_space(6.0);
-                });
-            };
+            ui.set_width(420.0);
             match &prompt.kind {
-                PromptKind::IncomingPair { peer_name, peer_id, code } => {
-                    ui.heading(format!("{}  Pair with {peer_name}?", ic::LINK));
-                    ui.label(format!(
-                        "{peer_name} ({}) wants to pair. Paired devices can send you files without asking, \
-                         and browse and copy from your shared folders.",
-                        short_id(peer_id)
-                    ));
-                    ui.label("Check that the other device shows the same code:");
-                    code_ui(ui, code);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(theme::accent_button("Codes match: Pair")).clicked() {
-                                answer = Some(Answer::Accept(None));
-                            }
-                            if ui.button("Decline").clicked() {
-                                answer = Some(Answer::Reject);
-                            }
-                        });
-                    });
+                PromptKind::IncomingPair {
+                    peer_name,
+                    peer_id,
+                    code,
+                } => {
+                    modal_title(ui, &format!("Pair with {peer_name}?"));
+                    ui.label(faint(format!("Device ID {}", short_id(peer_id))));
+                    code_block(ui, code);
+                    ui.label(dim(format!("Confirm {peer_name} shows the same code.")));
+                    modal_buttons(ui, "Decline", "Pair", &mut answer, Answer::Accept(None));
                 }
-                PromptKind::OutgoingPair { peer_name, peer_id, code } => {
-                    ui.heading(format!("{}  Pairing with {peer_name}", ic::LINK));
-                    ui.label(format!(
-                        "Confirm that {peer_name} ({}) shows this code, and accept there too:",
-                        short_id(peer_id)
-                    ));
-                    code_ui(ui, code);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(theme::accent_button("Codes match")).clicked() {
-                                answer = Some(Answer::Accept(None));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                answer = Some(Answer::Reject);
-                            }
-                        });
-                    });
+                PromptKind::OutgoingPair {
+                    peer_name,
+                    peer_id,
+                    code,
+                } => {
+                    modal_title(ui, &format!("Pairing with {peer_name}"));
+                    ui.label(faint(format!("Device ID {}", short_id(peer_id))));
+                    code_block(ui, code);
+                    ui.label(dim(format!("Confirm {peer_name} shows the same code.")));
+                    modal_buttons(
+                        ui,
+                        "Cancel",
+                        "Codes Match",
+                        &mut answer,
+                        Answer::Accept(None),
+                    );
                 }
                 PromptKind::IncomingOffer {
                     peer_name,
@@ -1428,49 +1661,51 @@ impl App {
                         .offer_dest
                         .entry(prompt.id)
                         .or_insert_with(|| default_dest.clone());
-                    ui.heading(format!("{}  {peer_name} wants to send you files", ic::DOWNLOAD_SIMPLE));
-                    ui.label(
-                        RichText::new(format!(
-                            "Not a paired device · ID {} · code {code}",
-                            short_id(peer_id)
-                        ))
-                        .weak(),
-                    );
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    modal_title(ui, &format!("Incoming from {peer_name}"));
+                    ui.label(faint(format!(
+                        "Not paired · {} · code {code}",
+                        short_id(peer_id)
+                    )));
+                    theme::section(ui, "Items", Some(items.len()));
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
                             for it in items {
-                                ui.label(format!("{}  {it}", ic::FILE));
+                                theme::row(ui, 26.0, |ui| {
+                                    ui.label(theme::icon(ic::FILE).color(TEXT_FAINT));
+                                    ui.add(Label::new(RichText::new(it).color(TEXT)).truncate());
+                                });
                             }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "{total_files} file{} · {}",
-                                if *total_files == 1 { "" } else { "s" },
-                                human_bytes(*total_bytes)
-                            ))
-                            .weak(),
-                        );
-                    });
+                    ui.label(dim(format!(
+                        "{} · {}",
+                        plural(*total_files, "file"),
+                        human_bytes(*total_bytes)
+                    )));
+                    theme::section(ui, "Save to", None);
                     ui.horizontal(|ui| {
-                        ui.label("Save to");
-                        ui.label(RichText::new(dest.display().to_string()).monospace());
-                        if ui.button(format!("{}  Change…", ic::FOLDER_OPEN)).clicked()
-                            && let Some(d) = rfd::FileDialog::new().set_directory(&*dest).pick_folder()
-                        {
-                            *dest = d;
-                        }
-                    });
-                    ui.horizontal(|ui| {
+                        ui.label(theme::icon(ic::FOLDER_SIMPLE).color(ACCENT));
+                        // Leave room for the button: long paths truncate.
+                        let w = (ui.available_width() - 100.0).max(60.0);
+                        ui.allocate_ui(egui::vec2(w, 28.0), |ui| {
+                            ui.set_min_width(w);
+                            ui.add(
+                                Label::new(RichText::new(dest.display().to_string()).color(TEXT))
+                                    .truncate(),
+                            )
+                            .on_hover_text(dest.display().to_string());
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(theme::accent_button("Accept")).clicked() {
-                                answer = Some(Answer::Accept(Some(dest.clone())));
-                            }
-                            if ui.button("Decline").clicked() {
-                                answer = Some(Answer::Reject);
+                            if ui.button("Change…").clicked()
+                                && let Some(d) =
+                                    rfd::FileDialog::new().set_directory(&*dest).pick_folder()
+                            {
+                                *dest = d;
                             }
                         });
                     });
+                    let accept = Answer::Accept(Some(dest.clone()));
+                    modal_buttons(ui, "Decline", "Accept", &mut answer, accept);
                 }
             }
         });
@@ -1487,24 +1722,30 @@ impl App {
         let mut keep = true;
         let name = self.node.device_name(&id).unwrap_or_default();
         let resp = egui::Modal::new(Id::unique("edit_addr")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading(format!("Address for {name}"));
-            ui.label(
-                RichText::new("Used when the device isn't visible on the local network.").weak(),
+            ui.set_width(360.0);
+            modal_title(ui, &format!("Address for {name}"));
+            ui.label(faint("Used when the device isn't on the local network"));
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("host or host:port")
+                    .desired_width(f32::INFINITY),
             );
-            ui.add(egui::TextEdit::singleline(&mut text).hint_text("host[:port]"));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(theme::accent_button("Save")).clicked() {
-                    if let Some(p) = self.node.config.lock().unwrap().peer_mut(&id) {
-                        let t = text.trim();
-                        p.manual_addr = (!t.is_empty()).then(|| t.to_string());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::primary("Save")).clicked() {
+                        if let Some(p) = self.node.config.lock().unwrap().peer_mut(&id) {
+                            let t = text.trim();
+                            p.manual_addr = (!t.is_empty()).then(|| t.to_string());
+                        }
+                        let _ = self.node.save_config();
+                        keep = false;
                     }
-                    let _ = self.node.save_config();
-                    keep = false;
-                }
-                if ui.button("Cancel").clicked() {
-                    keep = false;
-                }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
             });
         });
         if resp.should_close() {
@@ -1517,23 +1758,26 @@ impl App {
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         self.toasts
-            .retain(|t| t.at.elapsed() < Duration::from_secs(6));
+            .retain(|t| t.at.elapsed() < Duration::from_secs(5));
         if self.toasts.is_empty() {
             return;
         }
         egui::Area::new(Id::unique("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-24.0, -28.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -20.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 for t in &self.toasts {
                     egui::Frame::NONE
-                        .fill(theme::CARD_BG)
-                        .stroke(egui::Stroke::new(1.0, if t.ok { OK } else { DANGER }))
+                        .fill(theme::RAISED)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.set_max_width(380.0);
-                            ui.label(&t.text);
+                            ui.set_max_width(360.0);
+                            ui.horizontal(|ui| {
+                                theme::status_dot(ui, if t.ok { OK } else { DANGER });
+                                ui.label(RichText::new(&t.text).color(TEXT));
+                            });
                         });
                     ui.add_space(6.0);
                 }
@@ -1552,29 +1796,66 @@ impl App {
         if !dropped.is_empty() {
             self.open_send(dropped, None);
         }
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 Id::unique("dnd"),
             ));
-            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(190));
             painter.rect_stroke(
-                rect.shrink(16.0),
-                egui::CornerRadius::same(16),
-                egui::Stroke::new(2.0, ACCENT),
+                rect.shrink(14.0),
+                egui::CornerRadius::same(12),
+                egui::Stroke::new(1.5, ACCENT),
                 egui::StrokeKind::Inside,
             );
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("{}\nDrop to send", ic::PAPER_PLANE_TILT),
-                egui::FontId::proportional(28.0),
-                Color32::WHITE,
+                "Drop to send",
+                theme::semibold(22.0),
+                TEXT,
             );
         }
     }
+}
+
+fn transport_label(p: Preference) -> &'static str {
+    match p {
+        Preference::Auto => "QUIC, fall back to TCP",
+        Preference::Quic => "QUIC only",
+        Preference::Tcp => "TCP only",
+    }
+}
+
+fn modal_title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(theme::semibold(17.0)).color(TEXT));
+}
+
+fn code_block(ui: &mut Ui, code: &str) {
+    ui.add_space(8.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(code)
+                .font(egui::FontId::monospace(30.0))
+                .color(TEXT),
+        );
+    });
+    ui.add_space(8.0);
+}
+
+fn modal_buttons(ui: &mut Ui, no: &str, yes: &str, answer: &mut Option<Answer>, yes_val: Answer) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::primary(yes)).clicked() {
+                *answer = Some(yes_val);
+            }
+            if ui.button(no).clicked() {
+                *answer = Some(Answer::Reject);
+            }
+        });
+    });
 }
 
 impl eframe::App for App {
@@ -1582,12 +1863,12 @@ impl eframe::App for App {
         self.drain_events(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("title_bar")
             .exact_size(window_chrome::BAR_HEIGHT)
-            .frame(egui::Frame::NONE.fill(TITLE_BAR_BG))
+            .frame(egui::Frame::NONE.fill(SURFACE))
             .show_separator_line(false)
             .show(ui, |ui| window_chrome::title_bar(ui, "FileSync"));
 
@@ -1596,14 +1877,15 @@ impl eframe::App for App {
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(SIDEBAR_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 0)),
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
             )
             .show_separator_line(false)
             .show(ui, |ui| self.sidebar(ui));
 
-        let frame =
-            egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(20, 16));
+        let frame = egui::Frame::NONE
+            .fill(theme::BASE)
+            .inner_margin(egui::Margin::symmetric(24, 18));
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| match self.tab {
@@ -1624,6 +1906,14 @@ impl eframe::App for App {
         self.toasts_ui(&ctx);
         self.drop_zone(&ctx);
         window_chrome::resize_grip(&ctx, "main");
+
+        #[cfg(debug_assertions)]
+        if let Some(s) = self.snapshot.as_mut()
+            && s.tick(&ctx)
+        {
+            self.force_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn on_exit(&mut self) {

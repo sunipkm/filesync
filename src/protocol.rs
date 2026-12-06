@@ -147,6 +147,8 @@ pub enum Msg {
     },
     NeedsEnd,
     Summary(Summary),
+    /// Either side: the user cancelled; the connection closes next.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -43,17 +43,11 @@ fn instance_name(node: &Node) -> String {
 }
 
 fn advertise(node: &Node, daemon: &ServiceDaemon, port: u16) -> Result<()> {
-    let host = format!(
-        "{}.local.",
-        crate::config::default_device_name()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            })
-            .collect::<String>()
-    );
+    // Our own host name, never the machine's: the OS's mDNS responder
+    // (mDNSResponder, Avahi) owns `<hostname>.local.`, and publishing
+    // address records under it from a second responder conflicts with
+    // the system's, for every peer on the network.
+    let host = format!("filesync-{}.local.", &node.id()[..12]);
     let props = [
         ("id", node.id().to_string()),
         ("name", node.name()),

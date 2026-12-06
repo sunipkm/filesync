@@ -21,12 +21,13 @@
 //!    `--delete` pass removes receiver files missing from the manifest,
 //!    scoped to the transferred top-level directories only.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -38,6 +39,37 @@ use crate::protocol::{CHUNK, EntryKind, FileEntry, Msg, Summary, XferMode, expec
 pub const DELTA_MAX: u64 = 128 * 1024 * 1024;
 const MANIFEST_BATCH: usize = 512;
 
+/// Why a transfer stopped early, as opposed to failing.
+#[derive(Debug, thiserror::Error)]
+pub enum Abort {
+    #[error("cancelled")]
+    Local,
+    #[error("cancelled by the other device")]
+    Remote,
+}
+
+/// Reads the next message, returning early if the user cancels and
+/// turning the peer's `Cancelled` into [`Abort::Remote`].
+pub async fn recv<R: AsyncRead + Unpin>(r: &mut R, prog: &Progress) -> Result<Msg> {
+    tokio::select! {
+        m = expect_msg(r) => match m? {
+            Msg::Cancelled => Err(Abort::Remote.into()),
+            m => Ok(m),
+        },
+        _ = prog.wait_cancelled() => Err(Abort::Local.into()),
+    }
+}
+
+/// Best effort: tell the peer we cancelled, so it can say so instead of
+/// reporting a dropped connection.
+async fn notify_cancel<W: AsyncWrite + Unpin>(w: &mut W) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        write_msg(w, &Msg::Cancelled),
+    )
+    .await;
+}
+
 /// Live progress for one transfer, shared with the UI.
 #[derive(Default)]
 pub struct Progress {
@@ -47,17 +79,98 @@ pub struct Progress {
     pub done_bytes: AtomicU64,
     pub current: Mutex<String>,
     pub cancelled: AtomicBool,
+    /// When data started flowing, and when the transfer ended.
+    span: Mutex<(Option<Instant>, Option<Instant>)>,
+    /// Recent (time, done_bytes) samples for the live rate.
+    samples: Mutex<VecDeque<(Instant, u64)>>,
 }
 
+/// Window for the live transfer rate: long enough to smooth over bursts
+/// (per-file setup, delta computation), short enough to track changes.
+const RATE_WINDOW: Duration = Duration::from_secs(3);
+
 impl Progress {
+    pub fn mark_started(&self) {
+        let mut span = self.span.lock().unwrap();
+        if span.0.is_none() {
+            span.0 = Some(Instant::now());
+        }
+    }
+
+    pub fn mark_ended(&self) {
+        self.span.lock().unwrap().1 = Some(Instant::now());
+    }
+
+    /// Current rate in bytes/s over the last few seconds. `None` until
+    /// there's enough history to say. Call it regularly (each UI frame or
+    /// progress tick): calls are what record the samples.
+    pub fn rate(&self) -> Option<f64> {
+        let now = Instant::now();
+        let done = self.done_bytes.load(Ordering::Relaxed);
+        let mut q = self.samples.lock().unwrap();
+        if q.back()
+            .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(200))
+        {
+            q.push_back((now, done));
+        }
+        while q.len() > 2
+            && q.front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > RATE_WINDOW)
+        {
+            q.pop_front();
+        }
+        let (t0, b0) = *q.front()?;
+        let dt = now.duration_since(t0).as_secs_f64();
+        if dt < 0.5 {
+            return None;
+        }
+        Some(done.saturating_sub(b0) as f64 / dt)
+    }
+
+    /// Estimated time left at the current rate.
+    pub fn eta(&self) -> Option<Duration> {
+        let rate = self.rate()?;
+        if rate < 1.0 {
+            return None;
+        }
+        let left = self
+            .total_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.done_bytes.load(Ordering::Relaxed));
+        Some(Duration::from_secs_f64(left as f64 / rate))
+    }
+
+    /// Average rate over the whole transfer, once it has ended.
+    pub fn average_rate(&self) -> Option<f64> {
+        let (Some(start), Some(end)) = *self.span.lock().unwrap() else {
+            return None;
+        };
+        let secs = end.duration_since(start).as_secs_f64();
+        (secs > 0.05).then(|| self.done_bytes.load(Ordering::Relaxed) as f64 / secs)
+    }
+
+    /// How long data was flowing (start to end, or to now).
+    pub fn elapsed(&self) -> Option<Duration> {
+        let (start, end) = *self.span.lock().unwrap();
+        Some(end.unwrap_or_else(Instant::now).duration_since(start?))
+    }
+
     fn set_current(&self, s: &str) {
         *self.current.lock().unwrap() = s.to_string();
     }
     fn check(&self) -> Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            bail!("cancelled");
+        if self.is_cancelled() {
+            return Err(Abort::Local.into());
         }
         Ok(())
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+    async fn wait_cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
     pub fn fraction(&self) -> f32 {
         let total = self.total_bytes.load(Ordering::Relaxed);
@@ -74,33 +187,47 @@ impl Progress {
 
 // ───────────────────────────── sender ─────────────────────────────
 
-pub async fn send<S>(mut stream: S, manifest: Manifest, prog: Arc<Progress>) -> Result<Summary>
+/// Borrows the stream so the caller can close it gracefully afterwards,
+/// whatever the outcome.
+pub async fn send<S>(stream: &mut S, manifest: Manifest, prog: Arc<Progress>) -> Result<Summary>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let res = send_inner(stream, manifest, &prog).await;
+    if res.is_err() && prog.is_cancelled() {
+        notify_cancel(stream).await;
+    }
+    res
+}
+
+async fn send_inner<S>(stream: &mut S, manifest: Manifest, prog: &Progress) -> Result<Summary>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     for batch in manifest.entries.chunks(MANIFEST_BATCH) {
-        write_msg(&mut stream, &Msg::Entries(batch.to_vec())).await?;
+        write_msg(&mut *stream, &Msg::Entries(batch.to_vec())).await?;
     }
-    write_msg(&mut stream, &Msg::EntriesEnd).await?;
+    write_msg(&mut *stream, &Msg::EntriesEnd).await?;
 
     let mut bytes_sent = 0u64;
     loop {
         prog.check()?;
-        match expect_msg(&mut stream).await? {
+        match recv(&mut *stream, prog).await? {
             Msg::Plan { files, bytes } => {
                 prog.total_files.store(files, Ordering::Relaxed);
                 prog.total_bytes.store(bytes, Ordering::Relaxed);
+                prog.mark_started();
             }
             Msg::NeedFull { idx } => {
                 let (entry, local) = lookup(&manifest, idx)?;
                 prog.set_current(&entry.path);
-                bytes_sent += send_full(&mut stream, idx, entry, local, &prog).await?;
+                bytes_sent += send_full(&mut *stream, idx, entry, local, prog).await?;
             }
             Msg::NeedDelta { idx, signature } => {
                 let (entry, local) = lookup(&manifest, idx)?;
                 prog.set_current(&entry.path);
-                bytes_sent += send_delta(&mut stream, idx, local, signature).await?;
-                finish_file(&prog, entry.size);
+                bytes_sent += send_delta(&mut *stream, idx, local, signature).await?;
+                finish_file(prog, entry.size);
             }
             Msg::NeedBlocks {
                 idx,
@@ -110,15 +237,15 @@ where
                 let (entry, local) = lookup(&manifest, idx)?;
                 prog.set_current(&entry.path);
                 bytes_sent +=
-                    send_blocks(&mut stream, idx, local, block_size, &hashes, &prog).await?;
-                finish_file(&prog, entry.size);
+                    send_blocks(&mut *stream, idx, local, block_size, &hashes, prog).await?;
+                finish_file(prog, entry.size);
             }
             Msg::NeedsEnd => break,
             other => bail!("unexpected message from receiver: {other:?}"),
         }
     }
-    write_msg(&mut stream, &Msg::Done).await?;
-    match expect_msg(&mut stream).await? {
+    write_msg(&mut *stream, &Msg::Done).await?;
+    match recv(&mut *stream, prog).await? {
         Msg::Summary(mut s) => {
             s.bytes_sent = s.bytes_sent.max(bytes_sent);
             Ok(s)
@@ -355,9 +482,26 @@ pub struct ReceiveOptions {
     pub rename_existing_roots: bool,
 }
 
-pub async fn receive<S>(stream: S, opts: ReceiveOptions, prog: Arc<Progress>) -> Result<Summary>
+/// Borrows the stream so the caller can close it gracefully afterwards,
+/// whatever the outcome.
+pub async fn receive<S>(
+    stream: &mut S,
+    opts: ReceiveOptions,
+    prog: Arc<Progress>,
+) -> Result<Summary>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let res = receive_inner(stream, opts, &prog).await;
+    if res.is_err() && prog.is_cancelled() {
+        notify_cancel(stream).await;
+    }
+    res
+}
+
+async fn receive_inner<S>(stream: &mut S, opts: ReceiveOptions, prog: &Progress) -> Result<Summary>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
     std::fs::create_dir_all(&opts.dest)
@@ -365,7 +509,7 @@ where
 
     let mut entries: Vec<FileEntry> = Vec::new();
     loop {
-        match expect_msg(&mut rd).await? {
+        match recv(&mut rd, prog).await? {
             Msg::Entries(batch) => entries.extend(batch),
             Msg::EntriesEnd => break,
             other => bail!("expected manifest, got {other:?}"),
@@ -442,6 +586,7 @@ where
     prog.total_files
         .store(needs.len() as u64, Ordering::Relaxed);
     prog.total_bytes.store(plan_bytes, Ordering::Relaxed);
+    prog.mark_started();
 
     // Send needs concurrently with receiving data, so signature generation
     // for later files overlaps transfer of earlier ones.
@@ -452,7 +597,7 @@ where
         let targets = targets.clone();
         let needs = needs.clone();
         let files = needs.len() as u64;
-        tokio::spawn(async move {
+        async move {
             write_msg(
                 &mut wr,
                 &Msg::Plan {
@@ -476,47 +621,52 @@ where
             }
             write_msg(&mut wr, &Msg::NeedsEnd).await?;
             anyhow::Ok(wr)
-        })
+        }
     };
 
-    loop {
-        prog.check()?;
-        match expect_msg(&mut rd).await? {
-            Msg::FileBegin { idx, mode } => {
-                let i = idx as usize;
-                let (Some(entry), Some(Some(target))) = (entries.get(i), targets.get(i)) else {
-                    bail!("sender sent unknown entry {idx}");
-                };
-                if entry.kind != EntryKind::File || !needs.iter().any(|(n, _)| *n == idx) {
-                    bail!("sender sent unrequested entry {idx}");
-                }
-                prog.set_current(&entry.path);
-                match receive_file(&mut rd, mode, entry, target, &prog).await? {
-                    Ok(wire) => {
-                        summary.files_transferred += 1;
-                        summary.bytes_sent += wire;
-                        summary.bytes_logical += entry.size;
+    // Runs concurrently with `writer` (same task): data for early files
+    // streams in while needs for later ones are still being computed.
+    let reader = async {
+        loop {
+            prog.check()?;
+            match recv(&mut rd, prog).await? {
+                Msg::FileBegin { idx, mode } => {
+                    let i = idx as usize;
+                    let (Some(entry), Some(Some(target))) = (entries.get(i), targets.get(i)) else {
+                        bail!("sender sent unknown entry {idx}");
+                    };
+                    if entry.kind != EntryKind::File || !needs.iter().any(|(n, _)| *n == idx) {
+                        bail!("sender sent unrequested entry {idx}");
                     }
-                    Err(e) => {
-                        log::warn!("{}: {e}", entry.path);
-                        summary.files_failed += 1;
+                    prog.set_current(&entry.path);
+                    match receive_file(&mut rd, mode, entry, target, prog).await? {
+                        Ok(wire) => {
+                            summary.files_transferred += 1;
+                            summary.bytes_sent += wire;
+                            summary.bytes_logical += entry.size;
+                        }
+                        Err(e) => {
+                            log::warn!("{}: {e}", entry.path);
+                            summary.files_failed += 1;
+                        }
                     }
                 }
+                Msg::FileFailed { idx, reason } => {
+                    let name = entries
+                        .get(idx as usize)
+                        .map(|e| e.path.as_str())
+                        .unwrap_or("?");
+                    log::warn!("sender couldn't read {name}: {reason}");
+                    summary.files_failed += 1;
+                    prog.done_files.fetch_add(1, Ordering::Relaxed);
+                }
+                Msg::Done => break,
+                other => bail!("unexpected message from sender: {other:?}"),
             }
-            Msg::FileFailed { idx, reason } => {
-                let name = entries
-                    .get(idx as usize)
-                    .map(|e| e.path.as_str())
-                    .unwrap_or("?");
-                log::warn!("sender couldn't read {name}: {reason}");
-                summary.files_failed += 1;
-                prog.done_files.fetch_add(1, Ordering::Relaxed);
-            }
-            Msg::Done => break,
-            other => bail!("unexpected message from sender: {other:?}"),
         }
-    }
-    let mut wr = writer.await??;
+        anyhow::Ok(())
+    };
+    let (mut wr, ()) = tokio::try_join!(writer, reader)?;
 
     // Directory metadata last: writing files into them bumped their mtimes.
     for (e, t) in entries.iter().zip(targets.iter()).rev() {
@@ -682,7 +832,7 @@ async fn receive_file_inner<R: AsyncRead + Unpin>(
             let mut hasher = blake3::Hasher::new();
             let mut counted = 0u64;
             loop {
-                match expect_msg(rd).await? {
+                match recv(rd, prog).await? {
                     Msg::Data(d) => {
                         wire += d.len() as u64;
                         hasher.update(&d);
@@ -718,7 +868,7 @@ async fn receive_file_inner<R: AsyncRead + Unpin>(
         XferMode::Delta => {
             let mut delta = Vec::new();
             let hash = loop {
-                match expect_msg(rd).await? {
+                match recv(rd, prog).await? {
                     Msg::Data(d) => {
                         if (delta.len() + d.len()) as u64 > DELTA_MAX * 2 {
                             bail!("delta too large");
@@ -759,7 +909,7 @@ async fn receive_file_inner<R: AsyncRead + Unpin>(
             })();
             let mut out = prepared;
             let hash = loop {
-                match expect_msg(rd).await? {
+                match recv(rd, prog).await? {
                     Msg::Block { offset, data } => {
                         wire += data.len() as u64;
                         if let Ok(f) = out.as_mut() {
@@ -872,11 +1022,14 @@ mod tests {
 
     /// Runs a full sender/receiver exchange over an in-memory duplex pipe.
     async fn sync_dirs(src: &[PathBuf], dest: &Path, delete: bool) -> Summary {
-        let (a, b) = tokio::io::duplex(1 << 20);
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let manifest = fsutil::build_manifest(src).unwrap();
-        let send = tokio::spawn(send(a, manifest, Arc::new(Progress::default())));
+        let send =
+            tokio::spawn(
+                async move { send(&mut a, manifest, Arc::new(Progress::default())).await },
+            );
         let recv = receive(
-            b,
+            &mut b,
             ReceiveOptions {
                 dest: dest.to_path_buf(),
                 delete,

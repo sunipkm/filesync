@@ -63,6 +63,9 @@ pub struct Config {
     /// Hide to the tray instead of quitting when the window is closed.
     #[serde(default = "yes")]
     pub close_to_tray: bool,
+    /// QUIC (UDP) first with TCP fallback, or force one of them.
+    #[serde(default)]
+    pub transport: crate::transport::Preference,
     #[serde(default)]
     pub shares: Vec<Share>,
     #[serde(default)]
@@ -87,6 +90,7 @@ impl Default for Config {
             download_dir,
             accept_unpaired: true,
             close_to_tray: true,
+            transport: Default::default(),
             shares: vec![Share {
                 name: "Home".into(),
                 path: home,

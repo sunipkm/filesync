@@ -62,20 +62,23 @@ impl Identity {
 
     pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>> {
         let provider = provider();
-        let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(Arc::new(AnyCert(provider)))
             .with_single_cert(vec![self.cert.clone()], self.key()?)?;
+        // Required by QUIC; harmless on TCP.
+        cfg.alpn_protocols = vec![crate::transport::ALPN.to_vec()];
         Ok(Arc::new(cfg))
     }
 
     pub fn client_config(&self) -> Result<Arc<rustls::ClientConfig>> {
         let provider = provider();
-        let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
             .with_client_auth_cert(vec![self.cert.clone()], self.key()?)?;
+        cfg.alpn_protocols = vec![crate::transport::ALPN.to_vec()];
         Ok(Arc::new(cfg))
     }
 }

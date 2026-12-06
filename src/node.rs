@@ -12,13 +12,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::config::{Config, DEFAULT_PORT, Peer};
 use crate::fsutil;
@@ -27,10 +26,9 @@ use crate::protocol::{
     DirEntry, Msg, PROTOCOL_VERSION, PushOffer, Request, Summary, expect_msg, read_msg, write_msg,
 };
 use crate::sync::{self, Progress, ReceiveOptions};
+use crate::transport::{self, Stream, Transports};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOG: usize = 200;
 
 /// Where to connect: a known device (paired, or seen over mDNS) by ID, or
@@ -108,7 +106,10 @@ pub struct Transfer {
     pub label: String,
     pub progress: Arc<Progress>,
     pub state: Mutex<TransferState>,
-    pub started: Instant,
+    /// Which transport carried it, once connected.
+    pub transport: Mutex<Option<transport::Kind>>,
+    /// Held while the transfer runs (see `power.rs`).
+    activity: Mutex<Option<crate::power::Activity>>,
 }
 
 impl Transfer {
@@ -150,8 +151,7 @@ pub struct Node {
     pub mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     notifier: Hook<()>,
     prompt_hook: Hook<Arc<Prompt>>,
-    server_tls: Arc<rustls::ServerConfig>,
-    client_tls: Arc<rustls::ClientConfig>,
+    transports: Transports,
     next_id: AtomicU64,
 }
 
@@ -160,8 +160,7 @@ impl Node {
         let identity = Identity::load_or_create(&home)?;
         let config = Config::load(&home)?;
         Ok(Arc::new(Node {
-            server_tls: identity.server_config()?,
-            client_tls: identity.client_config()?,
+            transports: Transports::new(identity.server_config()?, identity.client_config()?)?,
             home,
             identity,
             config: Mutex::new(config),
@@ -318,8 +317,8 @@ impl Node {
 
     // ───────────────────────────── server ─────────────────────────────
 
-    /// Binds the listener (falling back to an OS-assigned port if the
-    /// configured one is taken) and serves forever on the runtime.
+    /// Binds TCP and UDP (QUIC) on the configured port (falling back to an
+    /// OS-assigned port if it's taken) and serves both forever.
     pub async fn start_server(self: &Arc<Self>) -> Result<u16> {
         let port = self.config.lock().unwrap().port;
         let listener = match TcpListener::bind(("0.0.0.0", port)).await {
@@ -331,7 +330,8 @@ impl Node {
         };
         let port = listener.local_addr()?.port();
         *self.listen_port.lock().unwrap() = Some(port);
-        let acceptor = TlsAcceptor::from(self.server_tls.clone());
+
+        let acceptor = self.transports.tls_acceptor();
         let node = self.clone();
         self.rt.spawn(async move {
             loop {
@@ -346,120 +346,174 @@ impl Node {
                 let node = node.clone();
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = node.handle_conn(acceptor, tcp, addr).await {
-                        log::debug!("connection from {addr}: {e:#}");
+                    let res = async {
+                        let stream = transport::accept_tcp(&acceptor, tcp, addr).await?;
+                        node.handle_stream(stream).await
+                    };
+                    if let Err(e) = res.await {
+                        log::debug!("TCP connection from {addr}: {e:#}");
                     }
                 });
             }
         });
+
+        // QUIC on the same port number, over UDP.
+        match self.transports.bind_server(port) {
+            Ok(endpoint) => {
+                let node = self.clone();
+                self.rt.spawn(async move {
+                    while let Some(incoming) = endpoint.accept().await {
+                        let node = node.clone();
+                        tokio::spawn(async move {
+                            let addr = incoming.remote_address();
+                            let res = async {
+                                let stream = transport::accept_quic(incoming).await?;
+                                node.handle_stream(stream).await
+                            };
+                            if let Err(e) = res.await {
+                                log::debug!("QUIC connection from {addr}: {e:#}");
+                            }
+                        });
+                    }
+                });
+            }
+            Err(e) => self.log(format!("QUIC unavailable on UDP {port} ({e:#}); TCP only")),
+        }
         Ok(port)
     }
 
-    async fn handle_conn(
-        self: Arc<Self>,
-        acceptor: TlsAcceptor,
-        tcp: TcpStream,
-        addr: SocketAddr,
-    ) -> Result<()> {
-        let _ = tcp.set_nodelay(true);
-        let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await??;
-        let peer_id = {
-            let (_, conn) = tls.get_ref();
-            let cert = conn
-                .peer_certificates()
-                .and_then(|c| c.first())
-                .ok_or_else(|| anyhow!("peer presented no certificate"))?;
-            identity::fingerprint(cert)
-        };
-        let req = match tokio::time::timeout(Duration::from_secs(30), read_msg(&mut tls)).await?? {
-            Msg::Request(r) => r,
-            other => bail!("expected a request, got {other:?}"),
-        };
+    async fn handle_stream(self: Arc<Self>, mut stream: Stream) -> Result<()> {
+        let peer_id = stream.peer_id.clone();
+        let addr = stream.peer_addr;
+        let req =
+            match tokio::time::timeout(Duration::from_secs(30), read_msg(&mut stream)).await?? {
+                Msg::Request(r) => r,
+                other => bail!("expected a request, got {other:?}"),
+            };
         let paired = self.config.lock().unwrap().is_paired(&peer_id);
 
-        match req {
+        let stream = match req {
             Request::Hello { .. } => {
                 let name = self.name();
                 write_msg(
-                    &mut tls,
+                    &mut stream,
                     &Msg::Hello {
                         name,
                         version: PROTOCOL_VERSION,
                     },
                 )
                 .await?;
+                stream
             }
             Request::Pair { name, port } => {
-                self.serve_pair(tls, peer_id, name, SocketAddr::new(addr.ip(), port))
+                self.serve_pair(stream, peer_id, name, SocketAddr::new(addr.ip(), port))
                     .await?
             }
             Request::List { path } => {
                 if !paired {
-                    return reject(&mut tls, "not paired").await;
-                }
-                let listing = {
-                    let cfg = self.config.lock().unwrap().clone();
-                    if path.trim_matches('/').is_empty() {
-                        Ok(fsutil::list_shares(&cfg))
-                    } else {
-                        fsutil::resolve_share_path(&cfg, &path, false)
-                            .and_then(|p| fsutil::list_dir(&p))
+                    reject(&mut stream, "not paired").await?;
+                } else {
+                    let listing = {
+                        let cfg = self.config.lock().unwrap().clone();
+                        if path.trim_matches('/').is_empty() {
+                            Ok(fsutil::list_shares(&cfg))
+                        } else {
+                            fsutil::resolve_share_path(&cfg, &path, false)
+                                .and_then(|p| fsutil::list_dir(&p))
+                        }
+                    };
+                    match listing {
+                        Ok(l) => write_msg(&mut stream, &Msg::Listing(l)).await?,
+                        Err(e) => write_msg(&mut stream, &Msg::Error(format!("{e:#}"))).await?,
                     }
-                };
-                match listing {
-                    Ok(l) => write_msg(&mut tls, &Msg::Listing(l)).await?,
-                    Err(e) => write_msg(&mut tls, &Msg::Error(format!("{e:#}"))).await?,
                 }
+                stream
             }
             Request::Pull { paths, delete: _ } => {
-                if !paired {
-                    return reject(&mut tls, "not paired").await;
+                match self.serve_pull(stream, &peer_id, paired, paths).await? {
+                    Some(s) => s,
+                    None => return Ok(()),
                 }
-                let cfg = self.config.lock().unwrap().clone();
-                let resolved: Result<Vec<PathBuf>> = paths
-                    .iter()
-                    .map(|p| {
-                        if p.trim_matches('/').is_empty() {
-                            bail!("pick something inside a share");
-                        }
-                        fsutil::resolve_share_path(&cfg, p, false)
-                    })
-                    .collect();
-                let manifest = match resolved {
-                    Ok(r) => {
-                        tokio::task::spawn_blocking(move || fsutil::build_manifest(&r)).await?
-                    }
-                    Err(e) => Err(e),
-                };
-                let manifest = match manifest {
-                    Ok(m) => m,
-                    Err(e) => {
-                        write_msg(&mut tls, &Msg::Error(format!("{e:#}"))).await?;
-                        return Ok(());
-                    }
-                };
-                write_msg(&mut tls, &Msg::Accepted).await?;
-                let peer = self.device_name(&peer_id).unwrap_or_default();
-                let t = self.new_transfer(Direction::Outgoing, &peer, label(&manifest.roots));
-                t.set(TransferState::Running);
-                let res =
-                    cancellable(&t.progress, sync::send(tls, manifest, t.progress.clone())).await;
-                self.finish(&t, res);
             }
-            Request::Push(offer) => self.serve_push(tls, peer_id, paired, offer).await?,
-        }
+            Request::Push(offer) => match self.serve_push(stream, peer_id, paired, offer).await? {
+                Some(s) => s,
+                None => return Ok(()),
+            },
+        };
+        stream.finish().await;
         Ok(())
+    }
+
+    /// Runs a transfer to completion (or cancellation) and records the
+    /// outcome. `fut` is responsible for closing its stream.
+    async fn run_transfer(
+        &self,
+        t: &Transfer,
+        fut: impl std::future::Future<Output = Result<Summary>>,
+    ) {
+        let res = cancellable(&t.progress, fut).await;
+        self.finish(t, res);
+    }
+
+    /// Returns the stream if it still needs closing, `None` once a
+    /// transfer has consumed and closed it.
+    async fn serve_pull(
+        self: &Arc<Self>,
+        mut stream: Stream,
+        peer_id: &str,
+        paired: bool,
+        paths: Vec<String>,
+    ) -> Result<Option<Stream>> {
+        if !paired {
+            reject(&mut stream, "not paired").await?;
+            return Ok(Some(stream));
+        }
+        let cfg = self.config.lock().unwrap().clone();
+        let resolved: Result<Vec<PathBuf>> = paths
+            .iter()
+            .map(|p| {
+                if p.trim_matches('/').is_empty() {
+                    bail!("pick something inside a share");
+                }
+                fsutil::resolve_share_path(&cfg, p, false)
+            })
+            .collect();
+        let manifest = match resolved {
+            Ok(r) => tokio::task::spawn_blocking(move || fsutil::build_manifest(&r)).await?,
+            Err(e) => Err(e),
+        };
+        let manifest = match manifest {
+            Ok(m) => m,
+            Err(e) => {
+                write_msg(&mut stream, &Msg::Error(format!("{e:#}"))).await?;
+                return Ok(Some(stream));
+            }
+        };
+        write_msg(&mut stream, &Msg::Accepted).await?;
+        let peer = self.device_name(peer_id).unwrap_or_default();
+        let t = self.new_transfer(Direction::Outgoing, &peer, label(&manifest.roots));
+        *t.transport.lock().unwrap() = Some(stream.kind());
+        t.set(TransferState::Running);
+        let prog = t.progress.clone();
+        self.run_transfer(&t, async move {
+            let res = sync::send(&mut stream, manifest, prog).await;
+            stream.finish().await;
+            res
+        })
+        .await;
+        Ok(None)
     }
 
     async fn serve_pair(
         self: &Arc<Self>,
-        mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+        mut tls: Stream,
         peer_id: String,
         peer_name: String,
         addr: SocketAddr,
-    ) -> Result<()> {
+    ) -> Result<Stream> {
         if peer_id == self.id() {
-            return reject(&mut tls, "can't pair a device with itself").await;
+            reject(&mut tls, "can't pair a device with itself").await?;
+            return Ok(tls);
         }
         let code = identity::pairing_code(self.id(), &peer_id);
         let answer = self
@@ -481,7 +535,7 @@ impl Node {
                 },
             )
             .await?;
-            return Ok(());
+            return Ok(tls);
         }
         write_msg(
             &mut tls,
@@ -499,22 +553,22 @@ impl Node {
                 self.log(format!(
                     "Pairing with {peer_name} was cancelled on their side"
                 ));
-                return Ok(());
+                return Ok(tls);
             }
         }
         self.add_peer(&peer_id, &peer_name, Some(addr));
         write_msg(&mut tls, &Msg::Accepted).await?;
         self.log(format!("Paired with {peer_name}"));
-        Ok(())
+        Ok(tls)
     }
 
     async fn serve_push(
         self: &Arc<Self>,
-        mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+        mut tls: Stream,
         peer_id: String,
         paired: bool,
         offer: PushOffer,
-    ) -> Result<()> {
+    ) -> Result<Option<Stream>> {
         let cfg = self.config.lock().unwrap().clone();
         let peer_name = if paired {
             self.device_name(&peer_id)
@@ -526,17 +580,21 @@ impl Node {
             match &offer.dest {
                 Some(d) => match fsutil::resolve_share_path(&cfg, d, true) {
                     Ok(p) => (p, false),
-                    Err(e) => return reject(&mut tls, &format!("{e:#}")).await,
+                    Err(e) => {
+                        reject(&mut tls, &format!("{e:#}")).await?;
+                        return Ok(Some(tls));
+                    }
                 },
                 None => (cfg.download_dir.clone(), true),
             }
         } else {
             if !cfg.accept_unpaired {
-                return reject(
+                reject(
                     &mut tls,
                     "this device doesn't accept files from unpaired devices",
                 )
-                .await;
+                .await?;
+                return Ok(Some(tls));
             }
             write_msg(&mut tls, &Msg::AwaitingApproval).await?;
             let answer = self
@@ -556,34 +614,40 @@ impl Node {
             match answer {
                 Answer::Accept(Some(dir)) => (dir, true),
                 Answer::Accept(None) => (cfg.download_dir.clone(), true),
-                Answer::Reject => return reject(&mut tls, "declined").await,
+                Answer::Reject => {
+                    reject(&mut tls, "declined").await?;
+                    return Ok(Some(tls));
+                }
             }
         };
         // An unpaired sender never gets to delete anything.
         let delete = paired && offer.delete && !rename_roots;
         write_msg(&mut tls, &Msg::Accepted).await?;
         let t = self.new_transfer(Direction::Incoming, &peer_name, label(&offer.items));
+        *t.transport.lock().unwrap() = Some(tls.kind());
         t.set(TransferState::Running);
         self.log(format!(
             "Receiving {} from {peer_name} into {}",
             t.label,
             dest.display()
         ));
-        let res = cancellable(
-            &t.progress,
-            sync::receive(
-                tls,
+        let prog = t.progress.clone();
+        self.run_transfer(&t, async move {
+            let res = sync::receive(
+                &mut tls,
                 ReceiveOptions {
                     dest,
                     delete,
                     rename_existing_roots: rename_roots,
                 },
-                t.progress.clone(),
-            ),
-        )
+                prog,
+            )
+            .await;
+            tls.finish().await;
+            res
+        })
         .await;
-        self.finish(&t, res);
-        Ok(())
+        Ok(None)
     }
 
     /// Prompts the user, but gives up as soon as the remote side hangs up
@@ -654,50 +718,28 @@ impl Node {
         Ok(out)
     }
 
-    /// Connects and authenticates. For a `Target::Device` the peer must
-    /// present exactly that certificate fingerprint.
-    pub async fn connect(
-        &self,
-        target: &Target,
-    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
-        let connector = TlsConnector::from(self.client_tls.clone());
+    /// Connects and authenticates, QUIC first with TCP fallback (see
+    /// `transport.rs`). For a `Target::Device` the peer must present
+    /// exactly that certificate fingerprint.
+    pub async fn connect(&self, target: &Target) -> Result<Stream> {
+        let pref = self.config.lock().unwrap().transport;
         let mut last_err = anyhow!("no addresses");
         for addr in self.candidates(target).await? {
-            let attempt = async {
-                let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| anyhow!("timed out"))??;
-                let _ = tcp.set_nodelay(true);
-                let tls = tokio::time::timeout(
-                    HANDSHAKE_TIMEOUT,
-                    connector.connect(identity::server_name(), tcp),
-                )
-                .await
-                .map_err(|_| anyhow!("TLS handshake timed out"))??;
-                let id = {
-                    let (_, conn) = tls.get_ref();
-                    let cert = conn
-                        .peer_certificates()
-                        .and_then(|c| c.first())
-                        .ok_or_else(|| anyhow!("no certificate"))?;
-                    identity::fingerprint(cert)
-                };
-                anyhow::Ok((tls, id))
-            };
-            match attempt.await {
-                Ok((tls, id)) => {
+            match self.transports.connect(addr, pref).await {
+                Ok(stream) => {
                     if let Target::Device(want) = target
-                        && *want != id
+                        && *want != stream.peer_id
                     {
                         bail!(
                             "{addr} answered with a different identity ({}) than expected ({}). \
                              If that device was reinstalled, unpair and pair again.",
-                            identity::short_id(&id),
+                            identity::short_id(&stream.peer_id),
                             identity::short_id(want)
                         );
                     }
-                    self.remember_addr(&id, addr);
-                    return Ok((tls, id));
+                    log::debug!("connected to {addr} over {}", stream.kind());
+                    self.remember_addr(&stream.peer_id, addr);
+                    return Ok(stream);
                 }
                 Err(e) => last_err = e.context(format!("connecting to {addr}")),
             }
@@ -724,13 +766,16 @@ impl Node {
     }
 
     pub async fn hello(&self, target: &Target) -> Result<(String, String)> {
-        let (mut tls, id) = self.connect(target).await?;
+        let mut tls = self.connect(target).await?;
+        let id = tls.peer_id.clone();
         write_msg(
             &mut tls,
             &Msg::Request(Request::Hello { name: self.name() }),
         )
         .await?;
-        match expect_msg(&mut tls).await? {
+        let reply = expect_msg(&mut tls).await;
+        tls.finish().await;
+        match reply? {
             Msg::Hello { name, .. } => Ok((id, name)),
             other => bail!("unexpected reply {other:?}"),
         }
@@ -744,8 +789,8 @@ impl Node {
         if peer_id == self.id() {
             bail!("that's this device");
         }
-        let (mut tls, id) = self.connect(target).await?;
-        if id != peer_id {
+        let mut tls = self.connect(target).await?;
+        if tls.peer_id != peer_id {
             bail!("device identity changed between connections");
         }
         let port = self
@@ -803,7 +848,8 @@ impl Node {
                     Msg::Accepted => {}
                     other => bail!("unexpected reply {other:?}"),
                 }
-                let addr = tls.get_ref().0.peer_addr().ok();
+                let addr = Some(tls.peer_addr);
+                tls.finish().await;
                 self.add_peer(&peer_id, &name, addr);
                 if let Target::Addr(a) = target
                     && let Some(p) = self.config.lock().unwrap().peer_mut(&peer_id)
@@ -819,7 +865,7 @@ impl Node {
     }
 
     pub async fn list(&self, peer_id: &str, path: &str) -> Result<Vec<DirEntry>> {
-        let (mut tls, _) = self.connect(&Target::Device(peer_id.to_string())).await?;
+        let mut tls = self.connect(&Target::Device(peer_id.to_string())).await?;
         write_msg(
             &mut tls,
             &Msg::Request(Request::List {
@@ -827,7 +873,9 @@ impl Node {
             }),
         )
         .await?;
-        match expect_msg(&mut tls).await? {
+        let reply = expect_msg(&mut tls).await;
+        tls.finish().await;
+        match reply? {
             Msg::Listing(l) => Ok(l),
             other => bail!("unexpected reply {other:?}"),
         }
@@ -840,7 +888,8 @@ impl Node {
             label,
             progress: Arc::new(Progress::default()),
             state: Mutex::new(TransferState::Waiting("Preparing…".into())),
-            started: Instant::now(),
+            transport: Mutex::new(None),
+            activity: Mutex::new(Some(crate::power::Activity::begin("Transferring files"))),
         });
         self.transfers.lock().unwrap().push(t.clone());
         self.notify();
@@ -848,6 +897,8 @@ impl Node {
     }
 
     fn finish(&self, t: &Transfer, res: Result<Summary>) {
+        t.activity.lock().unwrap().take();
+        t.progress.mark_ended();
         match res {
             Ok(s) => {
                 let verb = match t.direction {
@@ -872,11 +923,9 @@ impl Node {
                 t.set(TransferState::Done(s));
             }
             Err(e) => {
-                let msg = format!("{e:#}");
-                self.log(format!(
-                    "Transfer of {} with {} failed: {msg}",
-                    t.label, t.peer
-                ));
+                log::debug!("transfer of {} with {} failed: {e:#}", t.label, t.peer);
+                let msg = describe_failure(&e, &t.peer);
+                self.log(format!("{}: {msg}", t.label));
                 t.set(TransferState::Failed(msg));
             }
         }
@@ -908,9 +957,8 @@ impl Node {
         let node = self.clone();
         let t2 = t.clone();
         self.rt.spawn(async move {
-            let res =
-                cancellable(&t2.progress, node.push(&target, sources, dest, delete, &t2)).await;
-            node.finish(&t2, res);
+            node.run_transfer(&t2, node.push(&target, sources, dest, delete, &t2))
+                .await;
         });
         t
     }
@@ -933,7 +981,25 @@ impl Node {
             ));
         }
         t.set(TransferState::Waiting("Connecting…".into()));
-        let (mut tls, peer_id) = self.connect(target).await?;
+        let mut tls = self.connect(target).await?;
+        let res = self
+            .push_on(&mut tls, target, manifest, dest, delete, t)
+            .await;
+        tls.finish().await;
+        res
+    }
+
+    async fn push_on(
+        &self,
+        tls: &mut Stream,
+        target: &Target,
+        manifest: fsutil::Manifest,
+        dest: Option<String>,
+        delete: bool,
+        t: &Transfer,
+    ) -> Result<Summary> {
+        let peer_id = tls.peer_id.clone();
+        *t.transport.lock().unwrap() = Some(tls.kind());
         let paired = self.config.lock().unwrap().is_paired(&peer_id);
         t.set(TransferState::Waiting("Waiting for the receiver…".into()));
         let offer = PushOffer {
@@ -944,9 +1010,9 @@ impl Node {
             total_bytes: manifest.total_bytes(),
             delete,
         };
-        write_msg(&mut tls, &Msg::Request(Request::Push(offer))).await?;
+        write_msg(tls, &Msg::Request(Request::Push(offer))).await?;
         loop {
-            match expect_msg(&mut tls).await? {
+            match sync::recv(tls, &t.progress).await? {
                 Msg::Accepted => break,
                 // Unpaired (or no longer paired on their side): their user
                 // decides, and picks where the files go.
@@ -989,29 +1055,33 @@ impl Node {
         let node = self.clone();
         let t2 = t.clone();
         self.rt.spawn(async move {
-            let prog = t2.progress.clone();
-            let res = cancellable(&prog, async {
+            let fut = async {
                 t2.set(TransferState::Waiting("Connecting…".into()));
-                let (mut tls, _) = node.connect(&target).await?;
-                write_msg(&mut tls, &Msg::Request(Request::Pull { paths, delete })).await?;
-                match expect_msg(&mut tls).await? {
-                    Msg::Accepted => {}
-                    other => bail!("unexpected reply {other:?}"),
+                let mut tls = node.connect(&target).await?;
+                *t2.transport.lock().unwrap() = Some(tls.kind());
+                let res = async {
+                    write_msg(&mut tls, &Msg::Request(Request::Pull { paths, delete })).await?;
+                    match sync::recv(&mut tls, &t2.progress).await? {
+                        Msg::Accepted => {}
+                        other => bail!("unexpected reply {other:?}"),
+                    }
+                    t2.set(TransferState::Running);
+                    sync::receive(
+                        &mut tls,
+                        ReceiveOptions {
+                            dest: local_dest,
+                            delete,
+                            rename_existing_roots: false,
+                        },
+                        t2.progress.clone(),
+                    )
+                    .await
                 }
-                t2.set(TransferState::Running);
-                sync::receive(
-                    tls,
-                    ReceiveOptions {
-                        dest: local_dest,
-                        delete,
-                        rename_existing_roots: false,
-                    },
-                    t2.progress.clone(),
-                )
-                .await
-            })
-            .await;
-            node.finish(&t2, res);
+                .await;
+                tls.finish().await;
+                res
+            };
+            node.run_transfer(&t2, fut).await;
         });
         t
     }
@@ -1039,20 +1109,73 @@ impl Node {
 }
 
 /// Runs `fut` until it finishes or the transfer's Cancel button is hit.
-/// Dropping the future closes the connection, which the other side sees
-/// as an aborted transfer.
+/// Operations watch the cancel flag themselves (to tell the peer and close
+/// cleanly); this only drops `fut` if it doesn't wind down promptly.
 async fn cancellable<T>(
     prog: &Progress,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    tokio::pin!(fut);
     let watch = async {
         while !prog.cancelled.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     };
     tokio::select! {
-        r = fut => r,
-        _ = watch => bail!("cancelled"),
+        r = &mut fut => return r,
+        _ = watch => {}
+    }
+    match tokio::time::timeout(Duration::from_secs(5), &mut fut).await {
+        Ok(r) => r,
+        Err(_) => Err(sync::Abort::Local.into()),
+    }
+}
+
+/// A user-facing description of why a transfer stopped. Raw transport
+/// errors ("peer closed connection without sending TLS close_notify")
+/// mean nothing to users; they all amount to "the connection dropped".
+pub fn describe_failure(e: &anyhow::Error, peer: &str) -> String {
+    for cause in e.chain() {
+        if let Some(abort) = cause.downcast_ref::<sync::Abort>() {
+            return match abort {
+                sync::Abort::Local => "Cancelled".into(),
+                sync::Abort::Remote => format!("Cancelled by {peer}"),
+            };
+        }
+    }
+    for cause in e.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            match io.kind() {
+                UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected => {
+                    return format!("Connection to {peer} lost");
+                }
+                TimedOut => return format!("Connection to {peer} timed out"),
+                ConnectionRefused => return format!("{peer} refused the connection"),
+                _ => {}
+            }
+        }
+        if cause.downcast_ref::<quinn::ConnectionError>().is_some()
+            || cause.downcast_ref::<quinn::ReadError>().is_some()
+            || cause.downcast_ref::<quinn::WriteError>().is_some()
+        {
+            return format!("Connection to {peer} lost");
+        }
+    }
+    let text = format!("{e:#}");
+    let lower = text.to_lowercase();
+    if lower.contains("close_notify") || lower.contains("connection lost") || lower.contains("eof")
+    {
+        return format!("Connection to {peer} lost");
+    }
+    if lower.contains("timed out") {
+        return format!("Connection to {peer} timed out");
+    }
+    // Protocol-level rejections arrive as "rejected: <reason>".
+    match text.strip_prefix("rejected: ") {
+        Some("declined") => format!("Declined by {peer}"),
+        Some(reason) => format!("Declined by {peer}: {reason}"),
+        None => text,
     }
 }
 

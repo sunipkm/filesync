@@ -11,7 +11,7 @@ use egui_phosphor::regular as icon;
 
 use crate::theme::{ACCENT, DANGER};
 
-pub const BAR_HEIGHT: f32 = 40.0;
+pub const BAR_HEIGHT: f32 = 36.0;
 
 /// Draws the title bar into the current `ui` — call this from inside a
 /// `Panel::top(...).exact_size(BAR_HEIGHT)`. `title` is the
@@ -29,12 +29,16 @@ pub fn title_bar(ui: &mut egui::Ui, title: &str) {
 
         ui.add_space(10.0);
         ui.label(
-            RichText::new(icon::PAPER_PLANE_TILT)
-                .size(20.0)
+            crate::theme::icon(icon::PAPER_PLANE_TILT)
+                .size(18.0)
                 .color(ACCENT),
         );
         ui.add_space(6.0);
-        ui.label(RichText::new(title).strong().size(15.0));
+        ui.label(
+            RichText::new(title)
+                .font(crate::theme::medium(13.5))
+                .color(crate::theme::TEXT),
+        );
 
         // Window control buttons, drawn right-to-left so we can measure
         // how much space they take before laying out the drag region.
@@ -96,7 +100,7 @@ fn title_bar_button_colored(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        egui::FontId::proportional(15.0),
+        crate::theme::icon_font(14.0),
         color,
     );
     resp
@@ -118,7 +122,7 @@ pub fn resize_grip(ctx: &egui::Context, id_salt: &str) {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 icon::DOTS_SIX,
-                egui::FontId::proportional(14.0),
+                crate::theme::icon_font(13.0),
                 Color32::from_gray(140),
             );
             if resp.hovered() {

@@ -29,6 +29,22 @@ Every transfer works like `rsync -a src… dest/`:
 Sending into a device's *default* download folder never overwrites: a second `photo.jpg`
 arrives as `photo (2).jpg`. Sending to an explicit folder updates it in place, like rsync.
 
+## Transport
+
+Connections use **QUIC** (UDP) first and fall back to **TCP** when UDP doesn't get through.
+Both carry the same TLS 1.3 identity and protocol. A QUIC attempt that hasn't completed its
+handshake within 2.5 s falls back to TCP, and that address uses TCP only for the next 10 minutes.
+*Settings → Network → Transport* can force either one. Each transfer shows which transport it used.
+
+QUIC recovers from packet loss without TCP's head-of-line stalls and survives network changes
+(e.g. Wi-Fi roaming). It costs more CPU per byte, though. On loopback on an Apple-silicon Mac,
+a 1 GB transfer measured about 260 MB/s over QUIC and about 1.1 GB/s over TCP. That is still
+above gigabit Ethernet and Wi-Fi speeds, but on 10 GbE links choose TCP.
+
+Cancelling a transfer tells the other side ("Cancelled by …"). A peer that disappears
+(crash, sleep, cable pulled) is reported as "Connection lost": immediately over TCP, and within
+about 12 s over QUIC, which has no FIN/RST and relies on keep-alives and an idle timeout.
+
 ## Security model
 
 - Each device has a self-signed certificate created on first run. Its BLAKE3
@@ -67,14 +83,16 @@ For a headless server, run `filesync daemon [--port N]`. Pair requests and offer
 printed to its stderr; answer them with `filesync prompts`, then
 `filesync accept <id> [--to DIR]` or `filesync reject <id>`.
 
-The default port is TCP **47821**: allow it through the firewall on machines that should
-receive. Config and identity live in the OS config directory (`filesync id` shows
+The default port is **47821, TCP and UDP**: allow both through the firewall on machines
+that should receive. Config and identity live in the OS config directory (`filesync id` shows
 where). Set `FILESYNC_HOME` to run several independent instances on one machine.
 
 ## Platform notes
 
 - **macOS**: the context-menu entry is a Finder Quick Action (right-click → Quick
-  Actions). The first launch asks for Local Network access, which discovery needs.
+  Actions). The first launch asks for Local Network access, which discovery needs. While a
+  transfer runs, FileSync opts out of App Nap and idle sleep, so a hidden or tray-only window
+  doesn't slow it down.
 - **Windows**: the installer adds a Start Menu entry, starts FileSync at login, and
   registers the Explorer verb. On Windows 11 the verb is under "Show more options".
 - **Linux**: the binary registers its own `.desktop` entry and icons on first launch.
@@ -92,3 +110,8 @@ cargo test
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests on all three OSes. A `vX.Y.Z`
 tag also builds a macOS DMG, a Windows NSIS installer and a Linux tarball, and
 publishes them as a GitHub release.
+
+## Credits
+
+The UI font is [Inter](https://rsms.me/inter/) (SIL Open Font License 1.1), bundled in
+`assets/fonts/` with its license. Icons are [Phosphor](https://phosphoricons.com) (MIT).

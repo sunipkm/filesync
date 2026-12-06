@@ -276,6 +276,21 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
+pub fn human_rate(bytes_per_sec: f64) -> String {
+    format!("{}/s", human_bytes(bytes_per_sec.max(0.0) as u64))
+}
+
+/// `4.2s`, `42s`, `3:07`, `1:02:09`.
+pub fn human_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..10 => format!("{:.1}s", d.as_secs_f64()),
+        10..60 => format!("{s}s"),
+        60..3600 => format!("{}:{:02}", s / 60, s % 60),
+        _ => format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60),
+    }
+}
+
 /// Picks a name that doesn't exist yet in `dir`: `name`, `name (2)`, ...
 pub fn unique_child(dir: &Path, name: &str) -> String {
     if !dir.join(name).exists() {

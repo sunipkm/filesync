@@ -11,9 +11,11 @@ mod identity;
 mod integration;
 mod ipc;
 mod node;
+mod power;
 mod protocol;
 mod sync;
 mod theme;
+mod transport;
 mod tray;
 mod window_chrome;
 
@@ -552,10 +554,29 @@ async fn one_shot_inner(node: &Arc<Node>, cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Prints transfer progress on one updating line until it finishes.
 async fn report(t: &node::Transfer) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut last_waiting = String::new();
+    // Ctrl-C cancels gracefully (the other side is told) instead of
+    // killing the process mid-stream.
+    let cancel = t.progress.clone();
+    let ctrl_c = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\nCancelling…");
+            cancel
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let _abort_on_return = AbortOnDrop(ctrl_c);
     loop {
         match t.state() {
             node::TransferState::Waiting(msg) => {
@@ -566,19 +587,34 @@ async fn report(t: &node::Transfer) -> Result<()> {
             }
             node::TransferState::Running => {
                 let p = &t.progress;
+                let rate = p
+                    .rate()
+                    .map(fsutil::human_rate)
+                    .unwrap_or_else(|| "—".into());
+                let eta = p
+                    .eta()
+                    .map(fsutil::human_duration)
+                    .unwrap_or_else(|| "—".into());
                 eprint!(
-                    "\r{:>5.1}%  {}/{} files  {} / {}  {:<40.40}",
+                    "\r{:>5.1}%  {} / {}  {:>11}  ETA {:>7}  {}/{} files  {:<32.32}",
                     p.fraction() * 100.0,
-                    p.done_files.load(Relaxed),
-                    p.total_files.load(Relaxed),
                     fsutil::human_bytes(p.done_bytes.load(Relaxed)),
                     fsutil::human_bytes(p.total_bytes.load(Relaxed)),
+                    rate,
+                    eta,
+                    p.done_files.load(Relaxed),
+                    p.total_files.load(Relaxed),
                     p.current.lock().unwrap()
                 );
             }
             node::TransferState::Done(s) => {
+                let avg = t
+                    .progress
+                    .average_rate()
+                    .map(|r| format!(" at {}", fsutil::human_rate(r)))
+                    .unwrap_or_default();
                 eprintln!(
-                    "\rDone: {} of {} files updated, {} sent{}{}.{:40}",
+                    "\rDone: {} of {} files updated, {} sent{avg}{}{}.{:60}",
                     s.files_transferred,
                     s.files_total,
                     fsutil::human_bytes(s.bytes_sent),

@@ -1,0 +1,350 @@
+//! Byte-stream transports: QUIC (UDP) preferred, TCP+TLS as the fallback.
+//!
+//! Both carry the same TLS 1.3 identity and the same framed protocol; an
+//! operation runs over one bidirectional stream either way, so everything
+//! above this module (`sync.rs`, `node.rs`) is transport-agnostic.
+//!
+//! Why QUIC rather than raw UDP: QUIC *is* the reliable, congestion-
+//! controlled, encrypted protocol over UDP. It recovers from loss without
+//! TCP's head-of-line stalls, survives address changes (Wi-Fi roaming),
+//! and gets through more NATs. TCP remains for networks that block UDP:
+//! a QUIC attempt that hasn't completed its handshake within
+//! [`QUIC_ATTEMPT`] falls back, and the address is remembered as
+//! UDP-blocked for a while so later operations don't pay that delay again.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::pki_types::CertificateDer;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+use crate::identity;
+
+/// How long a QUIC handshake may take before falling back to TCP.
+pub const QUIC_ATTEMPT: Duration = Duration::from_millis(2500);
+/// How long an address that failed over QUIC is tried with TCP only.
+const UDP_BLOCKED_FOR: Duration = Duration::from_secs(600);
+pub const ALPN: &[u8] = b"filesync/1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preference {
+    /// QUIC first, TCP if UDP doesn't get through.
+    #[default]
+    Auto,
+    Quic,
+    Tcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Quic,
+    Tcp,
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Kind::Quic => "QUIC",
+            Kind::Tcp => "TCP",
+        })
+    }
+}
+
+enum Inner {
+    Tcp(Box<tokio_rustls::TlsStream<TcpStream>>),
+    Quic {
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        conn: quinn::Connection,
+    },
+}
+
+/// One authenticated, bidirectional byte stream to a peer.
+pub struct Stream {
+    inner: Inner,
+    pub peer_id: String,
+    pub peer_addr: SocketAddr,
+}
+
+impl Stream {
+    pub fn kind(&self) -> Kind {
+        match self.inner {
+            Inner::Tcp(_) => Kind::Tcp,
+            Inner::Quic { .. } => Kind::Quic,
+        }
+    }
+
+    /// Ends the stream gracefully, making sure everything written has
+    /// reached the peer before the connection goes away. (Dropping a QUIC
+    /// connection closes it immediately, discarding unacknowledged data,
+    /// so this must be called after the last write of an operation.)
+    pub async fn finish(self) {
+        match self.inner {
+            Inner::Tcp(mut s) => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), s.shutdown()).await;
+            }
+            Inner::Quic {
+                mut send,
+                recv,
+                conn,
+            } => {
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(10), send.stopped()).await;
+                drop(recv);
+                conn.close(0u32.into(), b"done");
+            }
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            Inner::Tcp(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Inner::Quic { recv, .. } => Pin::new(recv).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.get_mut().inner {
+            Inner::Tcp(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Inner::Quic { send, .. } => {
+                Pin::new(send).poll_write(cx, buf).map_err(io::Error::other)
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            Inner::Tcp(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Inner::Quic { send, .. } => Pin::new(send).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            Inner::Tcp(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Inner::Quic { send, .. } => Pin::new(send).poll_shutdown(cx),
+        }
+    }
+}
+
+fn transport_config() -> Arc<quinn::TransportConfig> {
+    let mut tc = quinn::TransportConfig::default();
+    // UDP has no FIN/RST, so a peer that vanishes (crash, sleep, cable
+    // pulled) is only noticed when the idle timeout fires: keep it short.
+    // Keep-alives hold healthy-but-quiet connections open meanwhile, e.g.
+    // while a user decides on an offer or a pairing.
+    tc.keep_alive_interval(Some(Duration::from_secs(4)));
+    tc.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(12)).expect("valid idle timeout"),
+    ));
+    // Large windows so a single stream can fill fast LAN links (the
+    // defaults are sized for the internet).
+    tc.stream_receive_window(quinn::VarInt::from_u32(32 << 20));
+    tc.receive_window(quinn::VarInt::from_u32(64 << 20));
+    tc.send_window(64 << 20);
+    Arc::new(tc)
+}
+
+/// QUIC endpoint state plus the TLS configs for both transports.
+pub struct Transports {
+    server_tls: Arc<rustls::ServerConfig>,
+    client_tls: Arc<rustls::ClientConfig>,
+    quic_client: quinn::ClientConfig,
+    quic_server: quinn::ServerConfig,
+    endpoint: Mutex<Option<quinn::Endpoint>>,
+    udp_blocked: Mutex<HashMap<SocketAddr, Instant>>,
+}
+
+impl Transports {
+    pub fn new(
+        server_tls: Arc<rustls::ServerConfig>,
+        client_tls: Arc<rustls::ClientConfig>,
+    ) -> Result<Self> {
+        let tc = transport_config();
+        let mut quic_server = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_tls.clone())
+                .map_err(|e| anyhow!("QUIC server config: {e}"))?,
+        ));
+        quic_server.transport_config(tc.clone());
+        let mut quic_client = quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(client_tls.clone())
+                .map_err(|e| anyhow!("QUIC client config: {e}"))?,
+        ));
+        quic_client.transport_config(tc);
+        Ok(Transports {
+            server_tls,
+            client_tls,
+            quic_client,
+            quic_server,
+            endpoint: Mutex::new(None),
+            udp_blocked: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn tls_acceptor(&self) -> tokio_rustls::TlsAcceptor {
+        tokio_rustls::TlsAcceptor::from(self.server_tls.clone())
+    }
+
+    /// Binds the QUIC server on `port` (UDP). The same endpoint is then
+    /// used for outgoing QUIC connections too.
+    pub fn bind_server(&self, port: u16) -> Result<quinn::Endpoint> {
+        let mut ep = quinn::Endpoint::server(
+            self.quic_server.clone(),
+            SocketAddr::from(([0, 0, 0, 0], port)),
+        )?;
+        // The default client config lives on this handle, not the shared
+        // endpoint state, so it must be set before handing out clones.
+        ep.set_default_client_config(self.quic_client.clone());
+        *self.endpoint.lock().unwrap() = Some(ep.clone());
+        Ok(ep)
+    }
+
+    fn client_endpoint(&self) -> Result<quinn::Endpoint> {
+        let mut guard = self.endpoint.lock().unwrap();
+        if let Some(ep) = guard.as_ref() {
+            return Ok(ep.clone());
+        }
+        let mut ep = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        ep.set_default_client_config(self.quic_client.clone());
+        *guard = Some(ep.clone());
+        Ok(ep)
+    }
+
+    fn udp_blocked(&self, addr: SocketAddr) -> bool {
+        let mut map = self.udp_blocked.lock().unwrap();
+        map.retain(|_, at| at.elapsed() < UDP_BLOCKED_FOR);
+        map.contains_key(&addr)
+    }
+
+    /// Connects to `addr`: QUIC first (per `pref`), else TCP.
+    pub async fn connect(&self, addr: SocketAddr, pref: Preference) -> Result<Stream> {
+        let try_quic = match pref {
+            Preference::Tcp => false,
+            Preference::Quic => true,
+            // QUIC endpoint is bound to IPv4 only.
+            Preference::Auto => addr.is_ipv4() && !self.udp_blocked(addr),
+        };
+        let mut quic_err = None;
+        if try_quic {
+            match tokio::time::timeout(QUIC_ATTEMPT, self.connect_quic(addr)).await {
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) => quic_err = Some(e),
+                Err(_) => quic_err = Some(anyhow!("QUIC handshake timed out")),
+            }
+            if pref == Preference::Quic {
+                return Err(quic_err.unwrap());
+            }
+            log::info!(
+                "QUIC to {addr} failed ({}); falling back to TCP",
+                quic_err.as_ref().unwrap()
+            );
+            self.udp_blocked
+                .lock()
+                .unwrap()
+                .insert(addr, Instant::now());
+        }
+        self.connect_tcp(addr).await.map_err(|e| match quic_err {
+            Some(q) => e.context(format!("QUIC also failed: {q}")),
+            None => e,
+        })
+    }
+
+    async fn connect_quic(&self, addr: SocketAddr) -> Result<Stream> {
+        let ep = self.client_endpoint()?;
+        let conn = ep.connect(addr, identity::SERVER_NAME)?.await?;
+        let peer_id = quic_peer_id(&conn)?;
+        let (send, recv) = conn.open_bi().await?;
+        Ok(Stream {
+            inner: Inner::Quic { send, recv, conn },
+            peer_id,
+            peer_addr: addr,
+        })
+    }
+
+    async fn connect_tcp(&self, addr: SocketAddr) -> Result<Stream> {
+        let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("TCP connect timed out"))??;
+        let _ = tcp.set_nodelay(true);
+        let connector = tokio_rustls::TlsConnector::from(self.client_tls.clone());
+        let tls = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.connect(identity::server_name(), tcp),
+        )
+        .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))??;
+        let peer_id = tls_peer_id(tls.get_ref().1.peer_certificates())?;
+        Ok(Stream {
+            inner: Inner::Tcp(Box::new(tls.into())),
+            peer_id,
+            peer_addr: addr,
+        })
+    }
+}
+
+fn tls_peer_id(certs: Option<&[CertificateDer<'_>]>) -> Result<String> {
+    let cert = certs
+        .and_then(|c| c.first())
+        .ok_or_else(|| anyhow!("peer presented no certificate"))?;
+    Ok(identity::fingerprint(cert))
+}
+
+fn quic_peer_id(conn: &quinn::Connection) -> Result<String> {
+    let certs = conn
+        .peer_identity()
+        .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .ok_or_else(|| anyhow!("peer presented no certificate"))?;
+    tls_peer_id(Some(&certs))
+}
+
+/// Server side: completes an accepted TCP connection's TLS handshake.
+pub async fn accept_tcp(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    tcp: TcpStream,
+    addr: SocketAddr,
+) -> Result<Stream> {
+    let _ = tcp.set_nodelay(true);
+    let tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await??;
+    let peer_id = tls_peer_id(tls.get_ref().1.peer_certificates())?;
+    Ok(Stream {
+        inner: Inner::Tcp(Box::new(tls.into())),
+        peer_id,
+        peer_addr: addr,
+    })
+}
+
+/// Server side: completes an incoming QUIC connection and accepts its
+/// operation stream.
+pub async fn accept_quic(incoming: quinn::Incoming) -> Result<Stream> {
+    let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
+    let peer_id = quic_peer_id(&conn)?;
+    let peer_addr = conn.remote_address();
+    let (send, recv) = tokio::time::timeout(Duration::from_secs(30), conn.accept_bi()).await??;
+    Ok(Stream {
+        inner: Inner::Quic { send, recv, conn },
+        peer_id,
+        peer_addr,
+    })
+}
